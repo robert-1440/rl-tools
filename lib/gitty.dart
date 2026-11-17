@@ -1937,13 +1937,22 @@ List<String> _prFolderKeys(Directory prDir) {
 
 Future<void> _checkPrsCommand(List<String> args) async {
   var interactive = false;
-  for (final arg in args) {
+  String? author;
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
     if (arg == '-h' || arg == '--help') {
       _printCheckPrsUsage();
       return;
     }
     if (arg == '-i') {
       interactive = true;
+      continue;
+    }
+    if (arg == '--author') {
+      if (i + 1 >= args.length || args[i + 1].isEmpty) {
+        _fail("--author needs a name");
+      }
+      author = args[++i];
       continue;
     }
     print("\x1b[31mError: Unknown ${arg.startsWith('-') ? 'option' : 'argument'} '$arg'\x1b[0m");
@@ -1993,6 +2002,14 @@ Future<void> _checkPrsCommand(List<String> args) async {
   if (prs.isEmpty) {
     print("No pull requests are waiting on your review");
     return;
+  }
+  if (author != null) {
+    final match = author.toLowerCase();
+    prs.retainWhere((pr) => pr.author.toLowerCase().contains(match));
+    if (prs.isEmpty) {
+      print("No pull requests waiting on your review with an author matching '$author'");
+      return;
+    }
   }
 
   // Match each pull request to a folder made by clone-pr, if there is one.
@@ -2050,7 +2067,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
 }
 
 void _printCheckPrsUsage() {
-  print("Usage: gitty check-prs [-i]");
+  print("Usage: gitty check-prs [--author <name>] [-i]");
   print("");
   print("Lists the open pull requests, across every organization and repository gh");
   print("can see, that are waiting on your review (directly or through a team).");
@@ -2058,6 +2075,9 @@ void _printCheckPrsUsage() {
   print("the pull request under ~/review-repos.");
   print("");
   print("Options:");
+  print("  --author <name>");
+  print("              Only show pull requests whose author contains <name>,");
+  print("              ignoring case.");
   print("  -i          Pick a pull request with the arrow keys (or j/k). Enter runs");
   print("              the folder's resume.sh when it has been reviewed before, and");
   print("              otherwise runs 'clone-pr --claude' on it; o opens it in the");
@@ -2270,6 +2290,7 @@ void _printUsage() {
   print("  pr-review-check [--prune | -i]      Show the status of each PR cloned under ~/review-repos (requires gh)");
   print("                  [--author <name>]   ...only PRs whose author contains <name> (any case)");
   print("  check-prs [-i]                      List open PRs waiting on your review, across all orgs (requires gh)");
+  print("            [--author <name>]         ...only PRs whose author contains <name> (any case)");
   print("  squash <message> [--base <branch>]  Squash the current branch's commits into one");
   print("  projects <action>                   Manage projects");
   print("");
