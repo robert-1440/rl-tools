@@ -1899,7 +1899,7 @@ class RequestedPr {
   String get key => '${owner.toLowerCase()}/${repo.toLowerCase()}#$number';
 }
 
-/// One page of [_requestedPrsQuery] results.
+/// One page of [_prSearchQuery] results.
 class RequestedPrPage {
   final List<RequestedPr> prs;
 
@@ -1909,11 +1909,12 @@ class RequestedPrPage {
   const RequestedPrPage(this.prs, this.nextCursor);
 }
 
-/// A GraphQL search for open pull requests waiting on the current user's
-/// review. Unlike `gh search prs --json`, it can return reviewDecision.
-const _requestedPrsQuery = r'''
-query($after: String) {
-  search(query: "is:pr is:open archived:false review-requested:@me", type: ISSUE, first: 100, after: $after) {
+/// A GraphQL search for pull requests matching the search text `$q`, such
+/// as [_reviewRequestedSearch]. Unlike `gh search prs --json`, it can return
+/// reviewDecision.
+const _prSearchQuery = r'''
+query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
@@ -1926,7 +1927,13 @@ query($after: String) {
 }
 ''';
 
-/// Parses a response to [_requestedPrsQuery]. Entries without a usable
+/// Open pull requests waiting on the current user's review.
+const _reviewRequestedSearch = 'is:pr is:open archived:false review-requested:@me';
+
+/// The current user's open draft pull requests.
+const _myDraftsSearch = 'is:pr is:open is:draft archived:false author:@me';
+
+/// Parses a response to [_prSearchQuery]. Entries without a usable
 /// repository or number are skipped.
 RequestedPrPage parseRequestedPrPage(String json) {
   final decoded = jsonDecode(json);
@@ -1969,6 +1976,7 @@ List<String> _prFolderKeys(Directory prDir) {
 
 Future<void> _checkPrsCommand(List<String> args) async {
   var interactive = false;
+  var drafts = false;
   String? author;
   for (var i = 0; i < args.length; i++) {
     final arg = args[i];
@@ -1978,6 +1986,10 @@ Future<void> _checkPrsCommand(List<String> args) async {
     }
     if (arg == '-i') {
       interactive = true;
+      continue;
+    }
+    if (arg == '--draft') {
+      drafts = true;
       continue;
     }
     if (arg == '--author') {
@@ -1991,8 +2003,11 @@ Future<void> _checkPrsCommand(List<String> args) async {
     _printCheckPrsUsage();
     exit(1);
   }
+  if (drafts && author != null) {
+    _fail("--author cannot be used with --draft, which shows only your own pull requests");
+  }
 
-  print("Searching for pull requests waiting on your review...");
+  print(drafts ? "Searching for your draft pull requests..." : "Searching for pull requests waiting on your review...");
   final prs = <RequestedPr>[];
   String? cursor;
   do {
@@ -2000,7 +2015,9 @@ Future<void> _checkPrsCommand(List<String> args) async {
       'api',
       'graphql',
       '-f',
-      'query=$_requestedPrsQuery',
+      'query=$_prSearchQuery',
+      '-f',
+      'q=${drafts ? _myDraftsSearch : _reviewRequestedSearch}',
       if (cursor != null) ...['-f', 'after=$cursor'],
     ]);
     final err = search.stderr.toString().trim();
@@ -2032,7 +2049,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
       return byName != 0 ? byName : a.number.compareTo(b.number);
     });
   if (prs.isEmpty) {
-    print("No pull requests are waiting on your review");
+    print(drafts ? "You have no open draft pull requests" : "No pull requests are waiting on your review");
     return;
   }
   if (author != null) {
@@ -2099,10 +2116,11 @@ Future<void> _checkPrsCommand(List<String> args) async {
 }
 
 void _printCheckPrsUsage() {
-  print("Usage: gitty check-prs [--author <name>] [-i]");
+  print("Usage: gitty check-prs [--author <name> | --draft] [-i]");
   print("");
   print("Lists the open pull requests, across every organization and repository gh");
-  print("can see, that are waiting on your review (directly or through a team).");
+  print("can see, that are waiting on your review (directly or through a team), or");
+  print("with --draft, your own open draft pull requests.");
   print("The Reviewed column says 'yes' when clone-pr has already made a folder for");
   print("the pull request under ~/review-repos.");
   print("");
@@ -2110,6 +2128,8 @@ void _printCheckPrsUsage() {
   print("  --author <name>");
   print("              Only show pull requests whose author contains <name>,");
   print("              ignoring case.");
+  print("  --draft     Show your own open draft pull requests instead of the ones");
+  print("              waiting on your review.");
   print("  -i          Pick a pull request with the arrow keys (or j/k). Enter runs");
   print("              the folder's resume.sh when it has been reviewed before, and");
   print("              otherwise runs 'clone-pr --claude' on it; o opens it in the");
@@ -2917,6 +2937,7 @@ void _printUsage() {
   print("                  [--author <name>]   ...only PRs whose author contains <name> (any case)");
   print("  check-prs [-i]                      List open PRs waiting on your review, across all orgs (requires gh)");
   print("            [--author <name>]         ...only PRs whose author contains <name> (any case)");
+  print("            [--draft]                 ...your own open draft PRs instead");
   print("  branches                            Pick a local branch to check out, open on GitHub or delete");
   print("  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree");
   print("              [-i]                   ...pick and order the branches from a list");
