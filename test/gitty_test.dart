@@ -178,6 +178,134 @@ void main() {
     });
   });
 
+  group('parseLocalBranches', () {
+    String line(String head, String name, [String upstream = '', String remote = '', String remoteRef = '', String track = '']) =>
+        [head, 'refs/heads/$name', upstream, remote, remoteRef, track].join('\t');
+
+    test('leaves out the current branch', () {
+      final branches = parseLocalBranches([line('*', 'main'), line(' ', 'other')].join('\n'), {});
+      expect(branches.map((b) => b.name), ['other']);
+    });
+
+    test('reads the upstream', () {
+      final b = parseLocalBranches(
+          line(' ', 'feature/x', 'refs/remotes/upstream/feat-x', 'upstream', 'refs/heads/feat-x', 'ahead 2'), {}).single;
+      expect(b.name, 'feature/x');
+      expect(b.remoteRef, 'refs/remotes/upstream/feat-x');
+      expect(b.remote, 'upstream/feat-x');
+      expect(b.remoteBranch, 'feat-x');
+      expect(b.gone, isFalse);
+    });
+
+    test('marks a gone upstream', () {
+      expect(parseLocalBranches(line(' ', 'x', 'refs/remotes/origin/x', 'origin', 'refs/heads/x', 'gone'), {}).single.gone,
+          isTrue);
+    });
+
+    test("falls back to origin's branch of the same name", () {
+      final b = parseLocalBranches(line(' ', 'x'), {'refs/remotes/origin/x'}).single;
+      expect(b.remoteRef, 'refs/remotes/origin/x');
+      expect(b.remote, 'origin/x');
+    });
+
+    test('has no remote otherwise', () {
+      final b = parseLocalBranches(line(' ', 'x'), {'refs/remotes/origin/y'}).single;
+      expect(b.remoteRef, '');
+      expect(b.remote, '');
+    });
+  });
+
+  group('branchWebUrl', () {
+    test('keeps slashes and encodes the rest', () {
+      expect(branchWebUrl(RemoteRepo('github.com', 'o', 'r'), 'feature/a#b'),
+          'https://github.com/o/r/tree/feature/a%23b');
+    });
+  });
+
+  group('keyForEscapeSequence', () {
+    test('names arrows, shifted arrows, Delete and F10', () {
+      expect(keyForEscapeSequence('', 'A'.codeUnitAt(0)), 'up');
+      expect(keyForEscapeSequence('', 'B'.codeUnitAt(0)), 'down');
+      expect(keyForEscapeSequence('1;2', 'A'.codeUnitAt(0)), 'shift-up');
+      expect(keyForEscapeSequence('1;2', 'B'.codeUnitAt(0)), 'shift-down');
+      expect(keyForEscapeSequence('3', '~'.codeUnitAt(0)), 'delete');
+      expect(keyForEscapeSequence('21', '~'.codeUnitAt(0)), 'f10');
+    });
+
+    test('ignores other sequences', () {
+      expect(keyForEscapeSequence('1;5', 'A'.codeUnitAt(0)), isNull);
+      expect(keyForEscapeSequence('20', '~'.codeUnitAt(0)), isNull);
+      expect(keyForEscapeSequence('', 'C'.codeUnitAt(0)), isNull);
+    });
+  });
+
+  group('moveListItem', () {
+    test('moves an item up and down', () {
+      final items = ['a', 'b', 'c'];
+      expect(moveListItem(items, 2, -1), 1);
+      expect(items, ['a', 'c', 'b']);
+      expect(moveListItem(items, 0, 1), 1);
+      expect(items, ['c', 'a', 'b']);
+    });
+
+    test('does not move past either end', () {
+      final items = ['a', 'b'];
+      expect(moveListItem(items, 0, -1), 0);
+      expect(moveListItem(items, 1, 1), 1);
+      expect(items, ['a', 'b']);
+    });
+  });
+
+  group('parseMergeLocalArgs', () {
+    test('reads the new branch and the branches to merge', () {
+      final o = parseMergeLocalArgs(['local-branch', 'branch1', 'branch2', 'branch3']);
+      expect(o.error, isNull);
+      expect(o.newBranch, 'local-branch');
+      expect(o.branches, ['branch1', 'branch2', 'branch3']);
+      expect(o.message, isNull);
+    });
+
+    test('reads -m anywhere', () {
+      expect(parseMergeLocalArgs(['-m', 'Combined', 'new', 'a', 'b']).message, 'Combined');
+      expect(parseMergeLocalArgs(['new', 'a', 'b', '--message', 'Combined']).message, 'Combined');
+    });
+
+    test('needs at least two branches to merge', () {
+      expect(parseMergeLocalArgs([]).error, isNotNull);
+      expect(parseMergeLocalArgs(['new']).error, isNotNull);
+      expect(parseMergeLocalArgs(['new', 'a']).error, contains('At least two'));
+    });
+
+    test('rejects a repeated branch, a missing message and unknown options', () {
+      expect(parseMergeLocalArgs(['new', 'a', 'b', 'a']).error, contains('more than once'));
+      expect(parseMergeLocalArgs(['new', 'a', 'b', '-m']).error, isNotNull);
+      expect(parseMergeLocalArgs(['new', 'a', 'b', '-x']).error, contains("'-x'"));
+    });
+
+    test('recognizes help', () {
+      expect(parseMergeLocalArgs(['new', '-h']).help, isTrue);
+    });
+
+    test('with -i, needs neither the new branch nor the branches', () {
+      for (final flag in ['-i', '--i']) {
+        final o = parseMergeLocalArgs([flag]);
+        expect(o.error, isNull);
+        expect(o.interactive, isTrue);
+        expect(o.newBranch, '');
+        expect(o.branches, isEmpty);
+      }
+      final o = parseMergeLocalArgs(['-i', 'new', 'a']);
+      expect(o.error, isNull);
+      expect(o.newBranch, 'new');
+      expect(o.branches, ['a']);
+      expect(parseMergeLocalArgs(['-i', 'new', 'a', 'a']).error, contains('more than once'));
+    });
+
+    test('builds the default message', () {
+      expect(defaultMergeLocalMessage('branch1', ['branch2', 'branch3']), 'Merge branch2, branch3 into branch1');
+    });
+  });
+
   group('parseSquashArgs', () {
     test('joins message words', () {
       final o = parseSquashArgs(['Fix', 'the', 'thing']);

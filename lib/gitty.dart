@@ -1414,6 +1414,21 @@ Future<void> _prReviewCheckCommand(List<String> args) async {
   }
 }
 
+/// The key named by the escape sequence `ESC [ <params> <finalByte>` (or
+/// `ESC O ...`), as [_TerminalKeys.next] names keys, or null for others.
+String? keyForEscapeSequence(String params, int finalByte) {
+  switch (String.fromCharCode(finalByte)) {
+    case 'A':
+      return params.isEmpty ? 'up' : (params == '1;2' ? 'shift-up' : null);
+    case 'B':
+      return params.isEmpty ? 'down' : (params == '1;2' ? 'shift-down' : null);
+    case '~':
+      if (params == '3') return 'delete';
+      if (params == '21') return 'f10';
+  }
+  return null;
+}
+
 /// Reads single keys from the controlling terminal. While open, the terminal
 /// is unbuffered and silent, with a short read timeout so that a lone ESC can
 /// be told apart from the start of an arrow key's escape sequence.
@@ -1444,8 +1459,9 @@ class _TerminalKeys {
 
   int _read() => _tty.readByteSync();
 
-  /// Waits for a key: 'up', 'down', 'enter', 'open', 'copy-branch', 'delete',
-  /// 'yes', 'no', 'escape', 'quit', or null for anything else. Both the
+  /// Waits for a key: 'up', 'down', 'shift-up' (also K), 'shift-down' (also
+  /// J), 'enter', 'toggle' (space), 'tab', 'f10', 'open', 'copy-branch',
+  /// 'delete', 'yes', 'no', 'escape', 'quit', or null for anything else. Both the
   /// backspace-style Delete key and forward delete give 'delete'.
   String? next() {
     var byte = _read();
@@ -1478,17 +1494,26 @@ class _TerminalKeys {
       case 110: // n
       case 78: // N
         return 'no';
+      case 32:
+        return 'toggle';
+      case 9:
+        return 'tab';
+      case 75: // K
+        return 'shift-up';
+      case 74: // J
+        return 'shift-down';
       case 27:
         final second = _read();
         if (second < 0) return 'escape';
         if (second != 91 && second != 79) return null; // '[' or 'O'
-        final third = _read();
-        if (third == 65) return 'up';
-        if (third == 66) return 'down';
-        if (third == 51 && _read() == 126) return 'delete'; // ESC [ 3 ~
-        // Swallow the rest of a longer sequence, such as a function key.
-        while (_read() >= 0) {}
-        return null;
+        // Parameter bytes up to the final byte, as in ESC [ 1 ; 2 A.
+        final params = StringBuffer();
+        for (;;) {
+          final next = _read();
+          if (next < 0) return null;
+          if (next >= 0x40 && next <= 0x7e) return keyForEscapeSequence(params.toString(), next);
+          params.writeCharCode(next);
+        }
     }
     return null;
   }
@@ -1505,7 +1530,8 @@ class _PickOutcome {
   final String message;
   final Future<void> Function()? then;
 
-  /// Lines for a confirmation box; when set, [onConfirm] runs on y.
+  /// Lines for a confirmation box; when set, [onConfirm] runs on y. What it
+  /// returns may itself be another confirmation.
   final List<String>? confirm;
   final Future<_PickOutcome> Function()? onConfirm;
 
@@ -1620,7 +1646,13 @@ Future<void> _pickFromTable(
         confirming = null;
         message = '';
         if (key == 'yes') {
-          apply(await pending.onConfirm!());
+          final outcome = await pending.onConfirm!();
+          // A confirmation can lead to another, such as a force delete.
+          if (outcome.confirm != null) {
+            confirming = outcome;
+          } else {
+            apply(outcome);
+          }
         }
         continue;
       }
@@ -2084,6 +2116,600 @@ void _printCheckPrsUsage() {
   print("              browser; Esc or q exits.");
 }
 
+/// A local branch, as listed by the `branches` command.
+class LocalBranch {
+  final String name;
+
+  /// The remote-tracking ref it is compared with (`refs/remotes/origin/x`):
+  /// its upstream, or else origin's branch of the same name. Empty for none.
+  final String remoteRef;
+
+  /// The remote's name (`origin`) and the branch's name there, for opening
+  /// it in the browser. Empty for none.
+  final String remoteName;
+  final String remoteBranch;
+
+  /// True when the upstream is set but its branch no longer exists.
+  final bool gone;
+
+  const LocalBranch(this.name,
+      {this.remoteRef = '', this.remoteName = '', this.remoteBranch = '', this.gone = false});
+
+  /// The remote branch for display, such as `origin/x`.
+  String get remote => remoteName.isEmpty ? '' : '$remoteName/$remoteBranch';
+}
+
+/// The `git for-each-ref` format [parseLocalBranches] reads.
+const localBranchFormat = '%(HEAD)%09%(refname)%09%(upstream)%09%(upstream:remotename)%09'
+    '%(upstream:remoteref)%09%(upstream:track,nobracket)';
+
+/// Parses `git for-each-ref refs/heads --format=<localBranchFormat>` output,
+/// leaving out the current branch. A branch without an upstream is matched
+/// with origin's branch of the same name when [originRefs] (full
+/// `refs/remotes/origin/...` names) has one.
+List<LocalBranch> parseLocalBranches(String output, Set<String> originRefs) {
+  const heads = 'refs/heads/';
+  final branches = <LocalBranch>[];
+  for (final line in output.split('\n')) {
+    final fields = line.split('\t');
+    if (fields.length < 6 || fields[0] == '*' || !fields[1].startsWith(heads)) continue;
+    final name = fields[1].substring(heads.length);
+    final upstream = fields[2];
+    if (upstream.isNotEmpty) {
+      final remoteRef = fields[4];
+      branches.add(LocalBranch(name,
+          remoteRef: upstream,
+          remoteName: fields[3],
+          remoteBranch: remoteRef.startsWith(heads) ? remoteRef.substring(heads.length) : remoteRef,
+          gone: fields[5] == 'gone'));
+      continue;
+    }
+    final origin = 'refs/remotes/origin/$name';
+    branches.add(originRefs.contains(origin)
+        ? LocalBranch(name, remoteRef: origin, remoteName: 'origin', remoteBranch: name)
+        : LocalBranch(name));
+  }
+  return branches;
+}
+
+/// The URL of [branch] on [remote] (`https://host/owner/repo/tree/<branch>`).
+String branchWebUrl(RemoteRepo remote, String branch) =>
+    'https://${remote.host}/${remote.owner}/${remote.repo}/tree/${branch.split('/').map(Uri.encodeComponent).join('/')}';
+
+Future<void> _branchesCommand(List<String> args) async {
+  for (final arg in args) {
+    if (arg == '-h' || arg == '--help') {
+      _printBranchesUsage();
+      return;
+    }
+    print("\x1b[31mError: Unknown ${arg.startsWith('-') ? 'option' : 'argument'} '$arg'\x1b[0m");
+    _printBranchesUsage();
+    exit(1);
+  }
+  if (_gitOutput(['rev-parse', '--git-dir']) == null) {
+    _fail("Not in a git repository");
+  }
+
+  final originRefs = (_gitOutput(['for-each-ref', 'refs/remotes/origin', '--format=%(refname)']) ?? '')
+      .split('\n')
+      .where((l) => l.isNotEmpty)
+      .toSet();
+  final branches = parseLocalBranches(
+      _executeGit(['for-each-ref', 'refs/heads', '--format=$localBranchFormat']), originRefs);
+  if (branches.isEmpty) {
+    print("No other local branches");
+    return;
+  }
+
+  // Commits each branch has that its remote branch doesn't.
+  int? aheadOf(LocalBranch b) {
+    if (b.remoteRef.isEmpty || b.gone) return null;
+    return int.tryParse(_gitOutput(['rev-list', '--count', '${b.remoteRef}..refs/heads/${b.name}']) ?? '');
+  }
+
+  final ahead = branches.map(aheadOf).toList();
+  final table = TableBuilder()
+    ..addColumn('branch', displayName: 'Branch')
+    ..addColumn('remote', displayName: 'Remote')
+    ..addColumn('ahead', displayName: 'Ahead');
+  for (var i = 0; i < branches.length; i++) {
+    final b = branches[i];
+    table.addRow({
+      'branch': b.name,
+      'remote': b.gone ? '${b.remote} (gone)' : b.remote,
+      'ahead': ahead[i]?.toString() ?? '',
+    });
+  }
+
+  final remaining = [...branches];
+  final remainingAhead = [...ahead];
+  await _pickFromTable(table.build(), '↑/↓ select, Enter checkout, o open on GitHub, Delete delete branch, Esc exit',
+      (key, index) async {
+    final branch = remaining[index];
+    _PickOutcome deleted() {
+      remaining.removeAt(index);
+      remainingAhead.removeAt(index);
+      return _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', removeRow: true);
+    }
+
+    switch (key) {
+      case 'enter':
+        final changes = _gitOutput(['status', '--porcelain', '--untracked-files=no']);
+        if (changes == null) {
+          return const _PickOutcome.message('\x1b[31mUnable to check for uncommitted changes\x1b[0m');
+        }
+        if (changes.isNotEmpty) {
+          return const _PickOutcome.message(
+              '\x1b[33mThe current branch has uncommitted changes; commit or stash them first\x1b[0m');
+        }
+        return _PickOutcome.finish(() async {
+          final result = await Process.start('git', ['switch', branch.name], mode: ProcessStartMode.inheritStdio);
+          exit(await result.exitCode);
+        });
+      case 'open':
+        if (branch.remoteName.isEmpty || branch.gone) {
+          return _PickOutcome.message('\x1b[33m${branch.name} is not on a remote\x1b[0m');
+        }
+        final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
+        if (remote == null) {
+          return _PickOutcome.message('\x1b[33mUnable to work out the URL of ${branch.remoteName}\x1b[0m');
+        }
+        return _PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
+      case 'delete':
+        final unpushed = remainingAhead[index];
+        return _PickOutcome.confirm([
+          'Delete branch ${branch.name}?',
+          if (branch.remoteRef.isEmpty)
+            '\x1b[31mWarning: it is not on a remote\x1b[0m'
+          else if (branch.gone)
+            '\x1b[31mWarning: its remote branch ${branch.remote} is gone\x1b[0m'
+          else if (unpushed != null && unpushed > 0)
+            '\x1b[31mWarning: $unpushed commit${unpushed == 1 ? '' : 's'} not pushed to ${branch.remote}\x1b[0m',
+        ], () async {
+          final result = Process.runSync('git', ['branch', '-d', branch.name], stderrEncoding: utf8);
+          if (result.exitCode == 0) return deleted();
+          final err = result.stderr.toString().trim();
+          if (!err.contains('not fully merged')) {
+            return _PickOutcome.message('\x1b[31m${err.isEmpty ? 'Unable to delete ${branch.name}' : err.split('\n').first}\x1b[0m');
+          }
+          return _PickOutcome.confirm([
+            '${branch.name} is not fully merged.',
+            '\x1b[31mIts unmerged commits will be lost. Delete it anyway?\x1b[0m',
+          ], () async {
+            final force = Process.runSync('git', ['branch', '-D', branch.name], stderrEncoding: utf8);
+            if (force.exitCode == 0) return deleted();
+            final err = force.stderr.toString().trim();
+            return _PickOutcome.message('\x1b[31m${err.isEmpty ? 'Unable to delete ${branch.name}' : err.split('\n').first}\x1b[0m');
+          });
+        });
+    }
+    return null;
+  });
+}
+
+void _printBranchesUsage() {
+  print("Usage: gitty branches");
+  print("");
+  print("Lists the local branches other than the current one, with each one's remote");
+  print("branch (its upstream, or else origin's branch of the same name) and how many");
+  print("commits it has that the remote branch doesn't. Pick one with the arrow keys");
+  print("(or j/k):");
+  print("");
+  print("  Enter   Check it out; refused while the current branch has uncommitted changes");
+  print("  o       Open it on GitHub, when it is on a remote");
+  print("  Delete  Delete it after confirming (warns about unpushed commits); a branch that");
+  print("          is not fully merged needs a second confirmation");
+  print("  Esc, q  Exit");
+}
+
+/// Options for the `merge-local` command.
+class MergeLocalOptions {
+  final String newBranch;
+  final List<String> branches;
+
+  /// The commit message given with `-m`, or null for the default.
+  final String? message;
+
+  /// Pick the branches from a list (`-i`); [branches] are then preselected
+  /// and [newBranch] may be empty.
+  final bool interactive;
+  final bool help;
+
+  /// Set when the arguments could not be parsed.
+  final String? error;
+
+  const MergeLocalOptions(
+      {this.newBranch = '',
+      this.branches = const [],
+      this.message,
+      this.interactive = false,
+      this.help = false,
+      this.error});
+}
+
+/// Parses `merge-local` arguments: `<new-branch> <branch> <branch2> ...` plus
+/// `-m <message>`, `-i` (also `--i`) and `-h`/`--help`. At least two distinct
+/// branches to merge are required, except with `-i`, where the new branch and
+/// the branches are both optional.
+MergeLocalOptions parseMergeLocalArgs(List<String> args) {
+  final positional = <String>[];
+  String? message;
+  var interactive = false;
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
+    if (arg == '-h' || arg == '--help') {
+      return const MergeLocalOptions(help: true);
+    }
+    if (arg == '-i' || arg == '--i') {
+      interactive = true;
+      continue;
+    }
+    if (arg == '-m' || arg == '--message') {
+      if (i + 1 >= args.length || args[i + 1].trim().isEmpty) {
+        return MergeLocalOptions(error: "Option '$arg' requires a message");
+      }
+      message = args[++i].trim();
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      return MergeLocalOptions(error: "Unknown option '$arg'");
+    }
+    positional.add(arg);
+  }
+  if (positional.isEmpty && !interactive) {
+    return const MergeLocalOptions(error: 'Please specify the new branch name and the branches to merge');
+  }
+  final branches = positional.skip(1).toList();
+  if (branches.length < 2 && !interactive) {
+    return const MergeLocalOptions(error: 'At least two branches to merge must be supplied');
+  }
+  final seen = <String>{};
+  for (final branch in branches) {
+    if (!seen.add(branch)) {
+      return MergeLocalOptions(error: "Branch '$branch' is listed more than once");
+    }
+  }
+  return MergeLocalOptions(
+      newBranch: positional.isEmpty ? '' : positional.first,
+      branches: branches,
+      message: message,
+      interactive: interactive);
+}
+
+/// The default commit message for merging [others] into [first].
+String defaultMergeLocalMessage(String first, List<String> others) => 'Merge ${others.join(', ')} into $first';
+
+/// Merges branches into a new branch without touching the working tree, the
+/// index or the current branch: `git merge-tree` works out each merge in the
+/// object database, and `git commit-tree` records one commit whose parents
+/// are all the merged branches.
+Future<void> _mergeLocalCommand(List<String> args) async {
+  final options = parseMergeLocalArgs(args);
+  if (options.help) {
+    _printMergeLocalUsage();
+    return;
+  }
+  if (options.error != null) {
+    print("\x1b[31mError: ${options.error}\x1b[0m");
+    _printMergeLocalUsage();
+    exit(1);
+  }
+
+  if (_gitOutput(['rev-parse', '--git-dir']) == null) {
+    _fail("Not in a git repository");
+  }
+  var newBranch = options.newBranch;
+  if (newBranch.isEmpty) {
+    stdout.write("Name of the new branch: ");
+    newBranch = stdin.readLineSync()?.trim() ?? '';
+    if (newBranch.isEmpty) {
+      _fail("No branch name given");
+    }
+  }
+  if (Process.runSync('git', ['check-ref-format', '--branch', newBranch]).exitCode != 0) {
+    _fail("'$newBranch' is not a valid branch name");
+  }
+  if (_refExists('refs/heads/$newBranch')) {
+    _fail("Branch '$newBranch' already exists");
+  }
+  for (final branch in options.branches) {
+    if (!_refExists(branch)) {
+      _fail("'$branch' is not a branch or commit");
+    }
+  }
+
+  if (options.interactive) {
+    await _pickBranchesToMerge(newBranch, options.branches, options.message);
+    return;
+  }
+  _mergeLocal(newBranch, options.branches, options.message);
+}
+
+/// Creates [newBranch] from the first of [branches] with the rest merged in,
+/// or exits with an error. Uses [message], or else the default message.
+void _mergeLocal(String newBranch, List<String> branches, String? message) {
+  final commits = <String>[];
+  for (final branch in branches) {
+    final commit = _gitOutput(['rev-parse', '--verify', '--quiet', '$branch^{commit}']);
+    if (commit == null || commit.isEmpty) {
+      _fail("'$branch' is not a branch or commit");
+    }
+    commits.add(commit);
+  }
+  final first = branches.first;
+  message ??= defaultMergeLocalMessage(first, branches.sublist(1));
+
+  // Merge one branch at a time. Each step after the first needs the previous
+  // result as a commit; those intermediate commits are never referenced and
+  // git eventually garbage-collects them.
+  var current = commits.first;
+  var currentName = first;
+  String tree = '';
+  for (var i = 1; i < commits.length; i++) {
+    final branch = branches[i];
+    print("Merging $branch...");
+    final result = Process.runSync(
+        'git', ['merge-tree', '--write-tree', '--name-only', '--no-messages', current, commits[i]],
+        stdoutEncoding: utf8, stderrEncoding: utf8);
+    final lines = result.stdout.toString().split('\n').where((l) => l.isNotEmpty).toList();
+    if (result.exitCode == 1) {
+      print("\x1b[31mError: Merging $branch into $currentName conflicts in:\x1b[0m");
+      for (final file in lines.skip(1).toSet()) {
+        print("  $file");
+      }
+      print("Nothing was created.");
+      exit(1);
+    }
+    if (result.exitCode != 0 || lines.isEmpty) {
+      print("\x1b[31mError: Unable to merge $branch into $currentName\x1b[0m");
+      final err = result.stderr.toString().trim();
+      if (err.isNotEmpty) print(err);
+      exit(1);
+    }
+    tree = lines.first;
+    if (i < commits.length - 1) {
+      current = _executeGit(['commit-tree', tree, '-p', current, '-p', commits[i], '-m', 'merge-local intermediate'])
+          .trim();
+      currentName = '$currentName + $branch';
+    }
+  }
+
+  final commit = _executeGit([
+    'commit-tree',
+    tree,
+    for (final c in commits) ...['-p', c],
+    '-m',
+    message,
+  ]).trim();
+  _executeGit(['branch', newBranch, commit]);
+
+  print("\x1b[32mCreated branch '$newBranch' at ${commit.substring(0, min(12, commit.length))}\x1b[0m: $message");
+  print("Your working tree and current branch are unchanged. To use it: git checkout $newBranch");
+}
+
+/// Moves the item at [index] in [items] by [delta] places, returning its new
+/// index. It does not move past either end.
+int moveListItem<T>(List<T> items, int index, int delta) {
+  final target = index + delta;
+  if (index < 0 || index >= items.length || target < 0 || target >= items.length) return index;
+  final item = items.removeAt(index);
+  items.insert(target, item);
+  return target;
+}
+
+/// The picker for `merge-local -i`: a list of the local branches, where
+/// space selects or deselects one, above a table of the selected branches in
+/// merge order, which Shift+↑/↓ reorders. F10 asks to confirm, then creates
+/// [newBranch]. [preselected] starts out selected.
+Future<void> _pickBranchesToMerge(String newBranch, List<String> preselected, String? message) async {
+  const heads = 'refs/heads/';
+  final all = <String>[];
+  var current = '';
+  for (final line in _executeGit(['for-each-ref', 'refs/heads', '--format=%(HEAD)%09%(refname)']).split('\n')) {
+    final fields = line.split('\t');
+    if (fields.length < 2 || !fields[1].startsWith(heads)) continue;
+    final name = fields[1].substring(heads.length);
+    all.add(name);
+    if (fields[0] == '*') current = name;
+  }
+  if (all.length < 2) {
+    _fail("There must be at least two local branches to merge");
+  }
+  final selected = [...preselected];
+
+  final keys = _TerminalKeys.open();
+  if (keys == null) {
+    _fail("-i needs a terminal");
+  }
+
+  final screenLines = stdout.hasTerminal ? stdout.terminalLines : 24;
+  var inSelected = false; // Which table the cursor is in.
+  var listIndex = 0;
+  var selIndex = 0;
+  var top = 0;
+  var note = '';
+  var confirming = false;
+  var drawn = 0;
+
+  List<String> tableLines(TableBuilder table) => table.build().split('\n').where((l) => l.isNotEmpty).toList();
+  String highlight(String line, bool on) => on ? '\x1b[7m$line\x1b[0m' : line;
+
+  void draw() {
+    final list = TableBuilder()
+      ..addColumn('order', displayName: '#')
+      ..addColumn('branch', displayName: 'Branch');
+    for (final name in all) {
+      final order = selected.indexOf(name);
+      list.addRow({
+        'order': order < 0 ? '' : '${order + 1}',
+        'branch': name == current ? '$name (current)' : name,
+      });
+    }
+    final listLines = tableLines(list);
+
+    final chosen = <String>['\x1b[1mSelected branches\x1b[0m (merge order)'];
+    if (selected.isEmpty) {
+      chosen.add('\x1b[2m  none yet: press space on a branch to select it\x1b[0m');
+    } else {
+      final table = TableBuilder()
+        ..addColumn('order', displayName: '#')
+        ..addColumn('branch', displayName: 'Branch')
+        ..addColumn('role', displayName: 'Role');
+      for (var i = 0; i < selected.length; i++) {
+        table.addRow({
+          'order': '${i + 1}',
+          'branch': selected[i],
+          'role': i == 0 ? "base: $newBranch starts from it" : 'merged in',
+        });
+      }
+      final lines = tableLines(table);
+      chosen.addAll(lines.take(2));
+      for (var i = 0; i < selected.length; i++) {
+        chosen.add(highlight(lines[i + 2], inSelected && i == selIndex));
+      }
+    }
+
+    final footer = confirming
+        ? _confirmBox([
+            'Create branch \x1b[1m$newBranch\x1b[0m from ${selected.first}',
+            'and merge into it, in this order:',
+            for (var i = 1; i < selected.length; i++) '  ${i + 1}. ${selected[i]}',
+            'Message: ${message ?? defaultMergeLocalMessage(selected.first, selected.sublist(1))}',
+          ])
+        : [
+            '\x1b[2m↑/↓ move, Tab switch table, Space select/deselect, Shift+↑/↓ (or K/J) reorder, '
+                'F10 create $newBranch, Esc exit\x1b[0m',
+            note,
+          ];
+
+    final visible = min(all.length, max(1, screenLines - 2 - 1 - chosen.length - footer.length - 1));
+    if (listIndex < top) top = listIndex;
+    if (listIndex >= top + visible) top = listIndex - visible + 1;
+    if (top + visible > all.length) top = max(0, all.length - visible);
+
+    final out = StringBuffer();
+    if (drawn > 0) out.write('\x1b[${drawn}A');
+    out.write('\r\x1b[J');
+    final lines = [
+      ...listLines.take(2),
+      for (var i = top; i < top + visible; i++) highlight(listLines[i + 2], !inSelected && i == listIndex),
+      '',
+      ...chosen,
+      ...footer,
+    ];
+    for (final line in lines) {
+      out.write('$line\n');
+    }
+    drawn = lines.length;
+    stdout.write(out);
+  }
+
+  stdout.write('\n\x1b[?25l');
+  var create = false;
+  try {
+    for (;;) {
+      draw();
+      final key = keys.next();
+      if (key == null) continue;
+      if (confirming) {
+        confirming = false;
+        if (key == 'yes') {
+          create = true;
+          return;
+        }
+        note = 'Not created';
+        continue;
+      }
+      note = '';
+      switch (key) {
+        case 'escape':
+        case 'quit':
+          return;
+        case 'up':
+          if (inSelected) {
+            if (selIndex > 0) {
+              selIndex--;
+            } else {
+              inSelected = false;
+              listIndex = all.length - 1;
+            }
+          } else if (listIndex > 0) {
+            listIndex--;
+          }
+        case 'down':
+          if (inSelected) {
+            if (selIndex < selected.length - 1) selIndex++;
+          } else if (listIndex < all.length - 1) {
+            listIndex++;
+          } else if (selected.isNotEmpty) {
+            inSelected = true;
+            selIndex = 0;
+          }
+        case 'tab':
+          if (inSelected || selected.isNotEmpty) {
+            inSelected = !inSelected;
+            selIndex = min(selIndex, selected.length - 1);
+          }
+        case 'toggle':
+        case 'enter':
+          if (inSelected) {
+            selected.removeAt(selIndex);
+            if (selected.isEmpty) {
+              inSelected = false;
+            } else {
+              selIndex = min(selIndex, selected.length - 1);
+            }
+          } else {
+            final name = all[listIndex];
+            if (!selected.remove(name)) selected.add(name);
+          }
+        case 'shift-up':
+        case 'shift-down':
+          if (inSelected) {
+            selIndex = moveListItem(selected, selIndex, key == 'shift-up' ? -1 : 1);
+          } else {
+            note = '\x1b[33mTab to the selected branches to reorder them\x1b[0m';
+          }
+        case 'f10':
+          if (selected.length < 2) {
+            note = '\x1b[33mSelect at least two branches first\x1b[0m';
+          } else {
+            confirming = true;
+          }
+      }
+    }
+  } finally {
+    keys.close();
+    stdout.write('\x1b[?25h');
+    if (create) {
+      _mergeLocal(newBranch, selected, message);
+    }
+  }
+}
+
+void _printMergeLocalUsage() {
+  print("Usage: gitty merge-local [-m <message>] <new-branch> <branch> <branch2> ...");
+  print("       gitty merge-local -i [-m <message>] [<new-branch> [<branch> ...]]");
+  print("");
+  print("Creates <new-branch> from <branch> with each further branch merged into it,");
+  print("as a single merge commit whose parents are all the branches. Your working");
+  print("tree, index and current branch are not touched. At least two branches to");
+  print("merge must be given. If any merge conflicts, it lists the conflicting files");
+  print("and creates nothing.");
+  print("");
+  print("Options:");
+  print("  -m <message>  Commit message (default: 'Merge <branch2>, ... into <branch>')");
+  print("  -i, --i       Pick the branches from a list of local branches instead");
+  print("                (any given are preselected; asks for <new-branch> if missing):");
+  print("                  ↑/↓       move, flowing between the list and the selected table");
+  print("                  Tab       switch between the list and the selected table");
+  print("                  Space     select or deselect a branch (Enter does too)");
+  print("                  Shift+↑/↓ in the selected table, move a branch up or down");
+  print("                            the merge order (K/J do too); the first is the base");
+  print("                  F10       with two or more selected, confirm and create");
+  print("                  Esc, q    exit without creating anything");
+}
+
 /// Options for the `squash` command.
 class SquashOptions {
   final String message;
@@ -2291,6 +2917,9 @@ void _printUsage() {
   print("                  [--author <name>]   ...only PRs whose author contains <name> (any case)");
   print("  check-prs [-i]                      List open PRs waiting on your review, across all orgs (requires gh)");
   print("            [--author <name>]         ...only PRs whose author contains <name> (any case)");
+  print("  branches                            Pick a local branch to check out, open on GitHub or delete");
+  print("  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree");
+  print("              [-i]                   ...pick and order the branches from a list");
   print("  squash <message> [--base <branch>]  Squash the current branch's commits into one");
   print("  projects <action>                   Manage projects");
   print("");
@@ -2352,6 +2981,12 @@ void process(List<String> args) {
       break;
     case 'check-prs':
       _checkPrsCommand(commandArgs);
+      break;
+    case 'branches':
+      _branchesCommand(commandArgs);
+      break;
+    case 'merge-local':
+      _mergeLocalCommand(commandArgs);
       break;
     case 'squash':
       _squashCommand(commandArgs);
