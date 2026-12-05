@@ -1461,7 +1461,8 @@ class _TerminalKeys {
 
   /// Waits for a key: 'up', 'down', 'shift-up' (also K), 'shift-down' (also
   /// J), 'enter', 'toggle' (space), 'tab', 'f10', 'open', 'copy-branch',
-  /// 'delete', 'yes', 'no', 'escape', 'quit', or null for anything else. Both the
+  /// 'push', 'pull-request', 'ignore', 'delete', 'yes', 'no', 'escape', 'quit', or null
+  /// for anything else. Both the
   /// backspace-style Delete key and forward delete give 'delete'.
   String? next() {
     var byte = _read();
@@ -1485,6 +1486,15 @@ class _TerminalKeys {
       case 98: // b
       case 66: // B
         return 'copy-branch';
+      case 112: // p
+      case 80: // P
+        return 'push';
+      case 114: // r
+      case 82: // R
+        return 'pull-request';
+      case 105: // i
+      case 73: // I
+        return 'ignore';
       case 127: // Delete (backspace)
       case 8:
         return 'delete';
@@ -1538,7 +1548,11 @@ class _PickOutcome {
   /// Drops the selected row from the table.
   final bool removeRow;
 
-  const _PickOutcome.message(this.message, {this.removeRow = false})
+  /// Replaces the whole table (header included) with this text, keeping the
+  /// selected row number where it can.
+  final String? table;
+
+  const _PickOutcome.message(this.message, {this.removeRow = false, this.table})
       : then = null,
         confirm = null,
         onConfirm = null;
@@ -1546,13 +1560,15 @@ class _PickOutcome {
       : message = '',
         confirm = null,
         onConfirm = null,
-        removeRow = false;
+        removeRow = false,
+        table = null;
 
   /// Asks a yes/no question in a box over the picker; any key but y cancels.
   const _PickOutcome.confirm(List<String> this.confirm, Future<_PickOutcome> Function() this.onConfirm)
       : message = '',
         then = null,
-        removeRow = false;
+        removeRow = false,
+        table = null;
 }
 
 /// The width [text] takes on screen, ignoring ANSI color codes.
@@ -1576,7 +1592,7 @@ List<String> _confirmBox(List<String> lines) {
 
 /// Shows [tableText] with one highlighted row that the arrow keys (or j/k)
 /// move; ESC or q exits. Any other recognized key ('enter', 'open',
-/// 'copy-branch', 'delete') goes to [onKey] with the selected row's index,
+/// 'copy-branch', 'delete', ...) goes to [onKey] with the selected row's index,
 /// and returns null to ignore it. [hint] is shown under the table.
 Future<void> _pickFromTable(
     String tableText, String hint, Future<_PickOutcome?> Function(String key, int index) onKey) async {
@@ -1631,6 +1647,20 @@ Future<void> _pickFromTable(
     if (outcome.removeRow) {
       rows.removeAt(selected);
       if (selected >= rows.length) selected = rows.length - 1;
+    }
+    final table = outcome.table;
+    if (table != null) {
+      final lines = table.split('\n').where((l) => l.isNotEmpty).toList();
+      // An empty table (no rows left) keeps the old header.
+      if (lines.isNotEmpty) {
+        header
+          ..clear()
+          ..addAll(lines.take(2));
+      }
+      rows
+        ..clear()
+        ..addAll(lines.skip(2));
+      selected = min(selected, rows.length - 1);
     }
   }
 
@@ -1933,6 +1963,9 @@ const _reviewRequestedSearch = 'is:pr is:open archived:false review-requested:@m
 /// The current user's open draft pull requests.
 const _myDraftsSearch = 'is:pr is:open is:draft archived:false author:@me';
 
+/// All the current user's open pull requests, drafts included.
+const _myPrsSearch = 'is:pr is:open archived:false author:@me';
+
 /// Parses a response to [_prSearchQuery]. Entries without a usable
 /// repository or number are skipped.
 RequestedPrPage parseRequestedPrPage(String json) {
@@ -1974,9 +2007,116 @@ List<String> _prFolderKeys(Directory prDir) {
       .toList();
 }
 
+/// Where check-prs keeps the repositories it leaves out.
+File _ignoredReposFile() => File(_joinPath([getHomePath(), '.gitty', 'ignored-repos.yaml']));
+
+/// The `<organization>/<repo>` entries in an ignored-repos.yaml file, in file
+/// order, without blanks or (case-insensitive) duplicates.
+List<String> parseIgnoredRepos(String yamlContent) {
+  final doc = loadYaml(yamlContent);
+  final list = doc is Map ? doc['repos'] : doc;
+  final repos = <String>[];
+  final seen = <String>{};
+  if (list is List) {
+    for (final entry in list) {
+      final repo = entry?.toString().trim() ?? '';
+      if (repo.isNotEmpty && seen.add(repo.toLowerCase())) repos.add(repo);
+    }
+  }
+  return repos;
+}
+
+/// The contents of an ignored-repos.yaml file holding [repos].
+String ignoredReposToYaml(List<String> repos) {
+  final buffer = StringBuffer()
+    ..writeln('# Repositories that gitty check-prs leaves out, as <organization>/<repo>.')
+    ..writeln('# Add them with the i key in check-prs -i; remove them with check-prs --show-ignored.');
+  if (repos.isEmpty) {
+    buffer.writeln('repos: []');
+  } else {
+    buffer.writeln('repos:');
+    for (final repo in repos) {
+      buffer.writeln('  - ${jsonEncode(repo)}');
+    }
+  }
+  return buffer.toString();
+}
+
+List<String> _loadIgnoredRepos() {
+  final file = _ignoredReposFile();
+  if (!file.existsSync()) return [];
+  try {
+    return parseIgnoredRepos(file.readAsStringSync());
+  } on YamlException catch (e) {
+    _fail("Unable to read ${file.path}: ${e.message}");
+  }
+}
+
+void _saveIgnoredRepos(List<String> repos) {
+  final file = _ignoredReposFile();
+  file.parent.createSync(recursive: true);
+  file.writeAsStringSync(ignoredReposToYaml(repos));
+}
+
+/// The ignored-repos entry for [owner]/[repo]; compare with [ignoredRepoKey].
+String ignoredRepoName(String owner, String repo) => '$owner/$repo';
+
+/// Matches ignored-repos entries regardless of case.
+String ignoredRepoKey(String name) => name.toLowerCase();
+
+/// `check-prs --show-ignored`: the ignored repositories, which Delete
+/// takes off the list after confirmation.
+Future<void> _showIgnoredRepos() async {
+  final repos = _loadIgnoredRepos();
+  if (repos.isEmpty) {
+    print("No repositories are ignored. Press i on a pull request in 'gitty check-prs -i' to ignore its repository.");
+    return;
+  }
+  String buildTable() {
+    final table = TableBuilder()
+      ..addColumn('org', displayName: 'Organization')
+      ..addColumn('repo', displayName: 'Repo');
+    for (final name in repos) {
+      final slash = name.indexOf('/');
+      table.addRow({
+        'org': slash < 0 ? name : name.substring(0, slash),
+        'repo': slash < 0 ? '' : name.substring(slash + 1),
+      });
+    }
+    return table.build();
+  }
+
+  print("Ignored repositories (${_ignoredReposFile().path.replaceFirst(getHomePath(), '~')}):");
+  if (!stdin.hasTerminal) {
+    print("\n${buildTable()}");
+    return;
+  }
+  await _pickFromTable(buildTable(), '↑/↓ select, Delete stop ignoring, o open in browser, Esc exit', (key, index) async {
+    final name = repos[index];
+    switch (key) {
+      case 'open':
+        return _PickOutcome.message(_openInBrowser('https://github.com/$name'));
+      case 'delete':
+        return _PickOutcome.confirm(['Stop ignoring \x1b[1m$name\x1b[0m?'], () async {
+          // Re-read the file in case another gitty changed it meanwhile.
+          final current = _loadIgnoredRepos()
+            ..removeWhere((r) => ignoredRepoKey(r) == ignoredRepoKey(name));
+          _saveIgnoredRepos(current);
+          repos.removeAt(index);
+          return _PickOutcome.message(
+              repos.isEmpty ? "No repositories are ignored any more" : "\x1b[32m$name is no longer ignored\x1b[0m",
+              removeRow: true);
+        });
+    }
+    return null;
+  });
+}
+
 Future<void> _checkPrsCommand(List<String> args) async {
   var interactive = false;
   var drafts = false;
+  var mine = false;
+  var showIgnored = false;
   String? author;
   for (var i = 0; i < args.length; i++) {
     final arg = args[i];
@@ -1992,6 +2132,14 @@ Future<void> _checkPrsCommand(List<String> args) async {
       drafts = true;
       continue;
     }
+    if (arg == '--mine') {
+      mine = true;
+      continue;
+    }
+    if (arg == '--show-ignored') {
+      showIgnored = true;
+      continue;
+    }
     if (arg == '--author') {
       if (i + 1 >= args.length || args[i + 1].isEmpty) {
         _fail("--author needs a name");
@@ -2003,11 +2151,20 @@ Future<void> _checkPrsCommand(List<String> args) async {
     _printCheckPrsUsage();
     exit(1);
   }
-  if (drafts && author != null) {
-    _fail("--author cannot be used with --draft, which shows only your own pull requests");
+  if (showIgnored) {
+    if (drafts || mine || author != null) {
+      _fail("--show-ignored cannot be used with --author, --mine or --draft");
+    }
+    return _showIgnoredRepos();
   }
+  if ((drafts || mine) && author != null) {
+    _fail("--author cannot be used with ${drafts ? '--draft' : '--mine'}, which shows only your own pull requests");
+  }
+  // --draft narrows --mine, so both together are the same as --draft.
+  final searchText = drafts ? _myDraftsSearch : (mine ? _myPrsSearch : _reviewRequestedSearch);
+  final found = drafts ? 'your draft pull requests' : (mine ? 'your pull requests' : 'pull requests waiting on your review');
 
-  print(drafts ? "Searching for your draft pull requests..." : "Searching for pull requests waiting on your review...");
+  print("Searching for $found...");
   final prs = <RequestedPr>[];
   String? cursor;
   do {
@@ -2017,7 +2174,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
       '-f',
       'query=$_prSearchQuery',
       '-f',
-      'q=${drafts ? _myDraftsSearch : _reviewRequestedSearch}',
+      'q=$searchText',
       if (cursor != null) ...['-f', 'after=$cursor'],
     ]);
     final err = search.stderr.toString().trim();
@@ -2049,7 +2206,9 @@ Future<void> _checkPrsCommand(List<String> args) async {
       return byName != 0 ? byName : a.number.compareTo(b.number);
     });
   if (prs.isEmpty) {
-    print(drafts ? "You have no open draft pull requests" : "No pull requests are waiting on your review");
+    print(drafts
+        ? "You have no open draft pull requests"
+        : (mine ? "You have no open pull requests" : "No pull requests are waiting on your review"));
     return;
   }
   if (author != null) {
@@ -2059,6 +2218,18 @@ Future<void> _checkPrsCommand(List<String> args) async {
       print("No pull requests waiting on your review with an author matching '$author'");
       return;
     }
+  }
+  final ignored = _loadIgnoredRepos().map(ignoredRepoKey).toSet();
+  final before = prs.length;
+  prs.removeWhere((pr) => ignored.contains(ignoredRepoKey(ignoredRepoName(pr.owner, pr.repo))));
+  final hidden = before - prs.length;
+  if (hidden > 0) {
+    print("\x1b[2m$hidden pull request${hidden == 1 ? '' : 's'} hidden in ignored repositories "
+        "(see --show-ignored)\x1b[0m");
+  }
+  if (prs.isEmpty) {
+    print("Every matching pull request is in an ignored repository");
+    return;
   }
 
   // Match each pull request to a folder made by clone-pr, if there is one.
@@ -2074,36 +2245,53 @@ Future<void> _checkPrsCommand(List<String> args) async {
   }
   String display(String path) => path.startsWith('$home/') ? '~${path.substring(home.length)}' : path;
 
-  final table = TableBuilder()
-    ..addColumn('url', displayName: 'URL')
-    ..addColumn('org', displayName: 'Organization')
-    ..addColumn('repo', displayName: 'Repo')
-    ..addColumn('number', displayName: 'PR #')
-    ..addColumn('author', displayName: 'Author')
-    ..addColumn('status', displayName: 'Status')
-    ..addColumn('reviewed', displayName: 'Reviewed');
-  for (final pr in prs) {
-    table.addRow({
-      'url': pr.url,
-      'org': pr.owner,
-      'repo': pr.repo,
-      'number': '${pr.number}',
-      'author': pr.author,
-      'status': pr.status,
-      'reviewed': folders.containsKey(pr.key) ? 'yes' : '',
-    });
+  String buildTable() {
+    final table = TableBuilder()
+      ..addColumn('url', displayName: 'URL')
+      ..addColumn('org', displayName: 'Organization')
+      ..addColumn('repo', displayName: 'Repo')
+      ..addColumn('number', displayName: 'PR #')
+      ..addColumn('author', displayName: 'Author')
+      ..addColumn('status', displayName: 'Status')
+      ..addColumn('reviewed', displayName: 'Reviewed');
+    for (final pr in prs) {
+      table.addRow({
+        'url': pr.url,
+        'org': pr.owner,
+        'repo': pr.repo,
+        'number': '${pr.number}',
+        'author': pr.author,
+        'status': pr.status,
+        'reviewed': folders.containsKey(pr.key) ? 'yes' : '',
+      });
+    }
+    return table.build();
   }
+
   if (!interactive) {
-    print("\n${table.build()}");
+    print("\n${buildTable()}");
     return;
   }
 
-  await _pickFromTable(table.build(), '↑/↓ select, Enter clone or resume, o open in browser, Esc exit',
+  await _pickFromTable(buildTable(), '↑/↓ select, Enter clone or resume, o open in browser, i ignore repo, Esc exit',
       (key, index) async {
     final pr = prs[index];
     switch (key) {
       case 'open':
         return _PickOutcome.message(_openInBrowser(pr.url));
+      case 'ignore':
+        final name = ignoredRepoName(pr.owner, pr.repo);
+        final repos = _loadIgnoredRepos();
+        if (!repos.any((r) => ignoredRepoKey(r) == ignoredRepoKey(name))) {
+          _saveIgnoredRepos(repos..add(name));
+        }
+        final before = prs.length;
+        prs.removeWhere((p) => ignoredRepoKey(ignoredRepoName(p.owner, p.repo)) == ignoredRepoKey(name));
+        final removed = before - prs.length;
+        final message = "\x1b[32mIgnoring $name\x1b[0m (hid $removed pull request${removed == 1 ? '' : 's'}; "
+            "undo with check-prs --show-ignored)";
+        // With no pull requests left the picker ends, showing the message.
+        return _PickOutcome.message(message, table: buildTable());
       case 'enter':
         final dir = folders[pr.key];
         if (dir != null) {
@@ -2116,24 +2304,33 @@ Future<void> _checkPrsCommand(List<String> args) async {
 }
 
 void _printCheckPrsUsage() {
-  print("Usage: gitty check-prs [--author <name> | --draft] [-i]");
+  print("Usage: gitty check-prs [--author <name> | --mine | --draft] [-i]");
+  print("       gitty check-prs --show-ignored");
   print("");
   print("Lists the open pull requests, across every organization and repository gh");
   print("can see, that are waiting on your review (directly or through a team), or");
-  print("with --draft, your own open draft pull requests.");
+  print("with --mine, your own open pull requests, or with --draft, just your drafts.");
   print("The Reviewed column says 'yes' when clone-pr has already made a folder for");
-  print("the pull request under ~/review-repos.");
+  print("the pull request under ~/review-repos. Pull requests in the repositories");
+  print("listed in ~/.gitty/ignored-repos.yaml are left out.");
   print("");
   print("Options:");
   print("  --author <name>");
   print("              Only show pull requests whose author contains <name>,");
   print("              ignoring case.");
-  print("  --draft     Show your own open draft pull requests instead of the ones");
-  print("              waiting on your review.");
+  print("  --mine      Show your own open pull requests (drafts included) instead");
+  print("              of the ones waiting on your review.");
+  print("  --draft     Show only your own open draft pull requests.");
   print("  -i          Pick a pull request with the arrow keys (or j/k). Enter runs");
   print("              the folder's resume.sh when it has been reviewed before, and");
   print("              otherwise runs 'clone-pr --claude' on it; o opens it in the");
-  print("              browser; Esc or q exits.");
+  print("              browser; i ignores its repository from now on (adding it to");
+  print("              ~/.gitty/ignored-repos.yaml) and hides that repository's");
+  print("              pull requests; Esc or q exits.");
+  print("  --show-ignored");
+  print("              List the ignored repositories. Delete stops ignoring the");
+  print("              selected one (after confirmation), o opens it in the browser,");
+  print("              Esc or q exits.");
 }
 
 /// A local branch, as listed by the `branches` command.
@@ -2152,8 +2349,14 @@ class LocalBranch {
   /// True when the upstream is set but its branch no longer exists.
   final bool gone;
 
+  /// True for the branch that is checked out.
+  final bool current;
+
   const LocalBranch(this.name,
-      {this.remoteRef = '', this.remoteName = '', this.remoteBranch = '', this.gone = false});
+      {this.remoteRef = '', this.remoteName = '', this.remoteBranch = '', this.gone = false, this.current = false});
+
+  /// True when there is a remote branch to compare with.
+  bool get onRemote => remoteRef.isNotEmpty && !gone;
 
   /// The remote branch for display, such as `origin/x`.
   String get remote => remoteName.isEmpty ? '' : '$remoteName/$remoteBranch';
@@ -2164,7 +2367,7 @@ const localBranchFormat = '%(HEAD)%09%(refname)%09%(upstream)%09%(upstream:remot
     '%(upstream:remoteref)%09%(upstream:track,nobracket)';
 
 /// Parses `git for-each-ref refs/heads --format=<localBranchFormat>` output,
-/// leaving out the current branch. A branch without an upstream is matched
+/// marking the current branch. A branch without an upstream is matched
 /// with origin's branch of the same name when [originRefs] (full
 /// `refs/remotes/origin/...` names) has one.
 List<LocalBranch> parseLocalBranches(String output, Set<String> originRefs) {
@@ -2172,8 +2375,9 @@ List<LocalBranch> parseLocalBranches(String output, Set<String> originRefs) {
   final branches = <LocalBranch>[];
   for (final line in output.split('\n')) {
     final fields = line.split('\t');
-    if (fields.length < 6 || fields[0] == '*' || !fields[1].startsWith(heads)) continue;
+    if (fields.length < 6 || !fields[1].startsWith(heads)) continue;
     final name = fields[1].substring(heads.length);
+    final current = fields[0] == '*';
     final upstream = fields[2];
     if (upstream.isNotEmpty) {
       final remoteRef = fields[4];
@@ -2181,20 +2385,61 @@ List<LocalBranch> parseLocalBranches(String output, Set<String> originRefs) {
           remoteRef: upstream,
           remoteName: fields[3],
           remoteBranch: remoteRef.startsWith(heads) ? remoteRef.substring(heads.length) : remoteRef,
-          gone: fields[5] == 'gone'));
+          gone: fields[5] == 'gone',
+          current: current));
       continue;
     }
     final origin = 'refs/remotes/origin/$name';
     branches.add(originRefs.contains(origin)
-        ? LocalBranch(name, remoteRef: origin, remoteName: 'origin', remoteBranch: name)
-        : LocalBranch(name));
+        ? LocalBranch(name, remoteRef: origin, remoteName: 'origin', remoteBranch: name, current: current)
+        : LocalBranch(name, current: current));
   }
   return branches;
 }
 
+/// [branch] as URL path segments, keeping its slashes.
+String _branchUrlPath(String branch) => branch.split('/').map(Uri.encodeComponent).join('/');
+
 /// The URL of [branch] on [remote] (`https://host/owner/repo/tree/<branch>`).
 String branchWebUrl(RemoteRepo remote, String branch) =>
-    'https://${remote.host}/${remote.owner}/${remote.repo}/tree/${branch.split('/').map(Uri.encodeComponent).join('/')}';
+    'https://${remote.host}/${remote.owner}/${remote.repo}/tree/${_branchUrlPath(branch)}';
+
+/// The URL of GitHub's page for opening a pull request from [branch] on
+/// [remote] into the repository's default branch.
+String pullRequestWebUrl(RemoteRepo remote, String branch) =>
+    'https://${remote.host}/${remote.owner}/${remote.repo}/compare/${_branchUrlPath(branch)}?expand=1';
+
+/// The `git push` arguments that push [branch]. A branch with a remote branch
+/// is pushed to it; otherwise it is pushed to [defaultRemote] under its own
+/// name (or, when its upstream is gone, under the upstream's name) and that
+/// becomes its upstream. Branches matched to origin's branch of the same name
+/// without an upstream get one too.
+List<String> branchPushArgs(LocalBranch branch, String defaultRemote, {required bool hasUpstream}) {
+  final remote = branch.remoteName.isEmpty ? defaultRemote : branch.remoteName;
+  final target = branch.remoteBranch.isEmpty ? branch.name : branch.remoteBranch;
+  final setUpstream = !hasUpstream || branch.gone;
+  return [
+    'push',
+    if (setUpstream) '--set-upstream',
+    remote,
+    'refs/heads/${branch.name}:refs/heads/$target',
+  ];
+}
+
+/// True if the working tree or index has changes to tracked files, or git
+/// cannot tell.
+bool _worktreeHasChanges() {
+  final changes = _gitOutput(['status', '--porcelain', '--untracked-files=no']);
+  return changes == null || changes.isNotEmpty;
+}
+
+/// The first line of git's error output worth showing.
+String _gitErrorLine(String stderr, String fallback) {
+  final lines = stderr.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+  if (lines.isEmpty) return fallback;
+  return lines.firstWhere((l) => l.contains('rejected') || l.startsWith('error') || l.startsWith('fatal'),
+      orElse: () => lines.last);
+}
 
 Future<void> _branchesCommand(List<String> args) async {
   for (final arg in args) {
@@ -2210,73 +2455,120 @@ Future<void> _branchesCommand(List<String> args) async {
     _fail("Not in a git repository");
   }
 
-  final originRefs = (_gitOutput(['for-each-ref', 'refs/remotes/origin', '--format=%(refname)']) ?? '')
-      .split('\n')
-      .where((l) => l.isNotEmpty)
-      .toSet();
-  final branches = parseLocalBranches(
-      _executeGit(['for-each-ref', 'refs/heads', '--format=$localBranchFormat']), originRefs);
+  var branches = <LocalBranch>[];
+  var ahead = <int?>[];
+  final upstreams = <String>{};
+
+  // Reads the branches, and how many commits each has that its remote
+  // branch doesn't, returning the table to show.
+  String load() {
+    final originRefs = (_gitOutput(['for-each-ref', 'refs/remotes/origin', '--format=%(refname)']) ?? '')
+        .split('\n')
+        .where((l) => l.isNotEmpty)
+        .toSet();
+    final output = _executeGit(['for-each-ref', 'refs/heads', '--format=$localBranchFormat']);
+    branches = parseLocalBranches(output, originRefs);
+    upstreams
+      ..clear()
+      ..addAll((_gitOutput(['for-each-ref', 'refs/heads', '--format=%(refname:lstrip=2)%09%(upstream)']) ?? '')
+          .split('\n')
+          .map((l) => l.split('\t'))
+          .where((f) => f.length == 2 && f[1].isNotEmpty)
+          .map((f) => f[0]));
+    ahead = [
+      for (final b in branches)
+        b.onRemote ? int.tryParse(_gitOutput(['rev-list', '--count', '${b.remoteRef}..refs/heads/${b.name}']) ?? '') : null
+    ];
+    final table = TableBuilder()
+      ..addColumn('branch', displayName: 'Branch')
+      ..addColumn('remote', displayName: 'Remote')
+      ..addColumn('ahead', displayName: 'Ahead');
+    for (var i = 0; i < branches.length; i++) {
+      final b = branches[i];
+      table.addRow({
+        'branch': b.current ? '${b.name} (current)' : b.name,
+        'remote': b.gone ? '${b.remote} (gone)' : b.remote,
+        'ahead': ahead[i]?.toString() ?? '',
+      });
+    }
+    return table.build();
+  }
+
+  final initial = load();
   if (branches.isEmpty) {
-    print("No other local branches");
+    print("No local branches");
     return;
   }
 
-  // Commits each branch has that its remote branch doesn't.
-  int? aheadOf(LocalBranch b) {
-    if (b.remoteRef.isEmpty || b.gone) return null;
-    return int.tryParse(_gitOutput(['rev-list', '--count', '${b.remoteRef}..refs/heads/${b.name}']) ?? '');
-  }
+  _PickOutcome warn(String text) => _PickOutcome.message('\x1b[33m$text\x1b[0m');
+  _PickOutcome error(String text) => _PickOutcome.message('\x1b[31m$text\x1b[0m');
+  String commits(int n) => '$n commit${n == 1 ? '' : 's'}';
 
-  final ahead = branches.map(aheadOf).toList();
-  final table = TableBuilder()
-    ..addColumn('branch', displayName: 'Branch')
-    ..addColumn('remote', displayName: 'Remote')
-    ..addColumn('ahead', displayName: 'Ahead');
-  for (var i = 0; i < branches.length; i++) {
-    final b = branches[i];
-    table.addRow({
-      'branch': b.name,
-      'remote': b.gone ? '${b.remote} (gone)' : b.remote,
-      'ahead': ahead[i]?.toString() ?? '',
-    });
-  }
-
-  final remaining = [...branches];
-  final remainingAhead = [...ahead];
-  await _pickFromTable(table.build(), '↑/↓ select, Enter checkout, o open on GitHub, Delete delete branch, Esc exit',
+  await _pickFromTable(
+      initial,
+      '↑/↓ select, Enter checkout, p push, r open pull request, o open on GitHub, Delete delete, Esc exit',
       (key, index) async {
-    final branch = remaining[index];
-    _PickOutcome deleted() {
-      remaining.removeAt(index);
-      remainingAhead.removeAt(index);
-      return _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', removeRow: true);
-    }
+    final branch = branches[index];
+    final unpushed = ahead[index];
+
+    _PickOutcome deleted() => _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', table: load());
 
     switch (key) {
       case 'enter':
-        final changes = _gitOutput(['status', '--porcelain', '--untracked-files=no']);
-        if (changes == null) {
-          return const _PickOutcome.message('\x1b[31mUnable to check for uncommitted changes\x1b[0m');
-        }
-        if (changes.isNotEmpty) {
-          return const _PickOutcome.message(
-              '\x1b[33mThe current branch has uncommitted changes; commit or stash them first\x1b[0m');
+        if (branch.current) return warn('Already on ${branch.name}');
+        if (_worktreeHasChanges()) {
+          return warn('The current branch has uncommitted changes; commit or stash them first');
         }
         return _PickOutcome.finish(() async {
           final result = await Process.start('git', ['switch', branch.name], mode: ProcessStartMode.inheritStdio);
           exit(await result.exitCode);
         });
+
       case 'open':
-        if (branch.remoteName.isEmpty || branch.gone) {
-          return _PickOutcome.message('\x1b[33m${branch.name} is not on a remote\x1b[0m');
+        if (!branch.onRemote) return warn('${branch.name} is not on a remote');
+        final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
+        if (remote == null) return warn('Unable to work out the URL of ${branch.remoteName}');
+        return _PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
+
+      case 'pull-request':
+        if (!branch.onRemote) return warn('${branch.name} is not on a remote; push it first (p)');
+        if (branch.current && _worktreeHasChanges()) {
+          return warn('${branch.name} has uncommitted changes; commit them and push first');
+        }
+        if (unpushed != null && unpushed > 0) {
+          return warn('${branch.name} has ${commits(unpushed)} not pushed to ${branch.remote}; push first (p)');
         }
         final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
-        if (remote == null) {
-          return _PickOutcome.message('\x1b[33mUnable to work out the URL of ${branch.remoteName}\x1b[0m');
+        if (remote == null) return warn('Unable to work out the URL of ${branch.remoteName}');
+        return _PickOutcome.message(_openInBrowser(pullRequestWebUrl(remote, branch.remoteBranch)));
+
+      case 'push':
+        if (branch.current && _worktreeHasChanges()) {
+          return warn('${branch.name} has uncommitted changes; commit or stash them first');
         }
-        return _PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
+        if (branch.onRemote && (unpushed ?? 0) == 0) {
+          return warn('${branch.name} has nothing to push to ${branch.remote}');
+        }
+        final remoteName = branch.remoteName.isEmpty ? 'origin' : branch.remoteName;
+        if (_gitOutput(['remote', 'get-url', remoteName]) == null) {
+          return warn("There is no '$remoteName' remote to push ${branch.name} to");
+        }
+        final pushArgs = branchPushArgs(branch, 'origin', hasUpstream: upstreams.contains(branch.name));
+        // Say what's happening over the message line while git runs.
+        stdout.write('\x1b[1A\r\x1b[2K\x1b[2mgit ${pushArgs.join(' ')} ...\x1b[0m\n');
+        final result = Process.runSync('git', pushArgs,
+            stderrEncoding: utf8,
+            // Fail instead of prompting for credentials: the terminal is in
+            // single-key mode.
+            environment: {'GIT_TERMINAL_PROMPT': '0'});
+        if (result.exitCode != 0) {
+          return error('Push failed: ${_gitErrorLine(result.stderr.toString(), 'git push failed')}');
+        }
+        final target = branch.remoteBranch.isEmpty ? branch.name : branch.remoteBranch;
+        return _PickOutcome.message('\x1b[32mPushed ${branch.name} to $remoteName/$target\x1b[0m', table: load());
+
       case 'delete':
-        final unpushed = remainingAhead[index];
+        if (branch.current) return warn("${branch.name} is the current branch; it can't be deleted");
         return _PickOutcome.confirm([
           'Delete branch ${branch.name}?',
           if (branch.remoteRef.isEmpty)
@@ -2284,13 +2576,13 @@ Future<void> _branchesCommand(List<String> args) async {
           else if (branch.gone)
             '\x1b[31mWarning: its remote branch ${branch.remote} is gone\x1b[0m'
           else if (unpushed != null && unpushed > 0)
-            '\x1b[31mWarning: $unpushed commit${unpushed == 1 ? '' : 's'} not pushed to ${branch.remote}\x1b[0m',
+            '\x1b[31mWarning: ${commits(unpushed)} not pushed to ${branch.remote}\x1b[0m',
         ], () async {
           final result = Process.runSync('git', ['branch', '-d', branch.name], stderrEncoding: utf8);
           if (result.exitCode == 0) return deleted();
-          final err = result.stderr.toString().trim();
+          final err = result.stderr.toString();
           if (!err.contains('not fully merged')) {
-            return _PickOutcome.message('\x1b[31m${err.isEmpty ? 'Unable to delete ${branch.name}' : err.split('\n').first}\x1b[0m');
+            return error(_gitErrorLine(err, 'Unable to delete ${branch.name}'));
           }
           return _PickOutcome.confirm([
             '${branch.name} is not fully merged.',
@@ -2298,8 +2590,7 @@ Future<void> _branchesCommand(List<String> args) async {
           ], () async {
             final force = Process.runSync('git', ['branch', '-D', branch.name], stderrEncoding: utf8);
             if (force.exitCode == 0) return deleted();
-            final err = force.stderr.toString().trim();
-            return _PickOutcome.message('\x1b[31m${err.isEmpty ? 'Unable to delete ${branch.name}' : err.split('\n').first}\x1b[0m');
+            return error(_gitErrorLine(force.stderr.toString(), 'Unable to delete ${branch.name}'));
           });
         });
     }
@@ -2310,12 +2601,18 @@ Future<void> _branchesCommand(List<String> args) async {
 void _printBranchesUsage() {
   print("Usage: gitty branches");
   print("");
-  print("Lists the local branches other than the current one, with each one's remote");
+  print("Lists the local branches, the current one marked, with each one's remote");
   print("branch (its upstream, or else origin's branch of the same name) and how many");
   print("commits it has that the remote branch doesn't. Pick one with the arrow keys");
   print("(or j/k):");
   print("");
   print("  Enter   Check it out; refused while the current branch has uncommitted changes");
+  print("  p       Push it, when it has commits its remote branch doesn't or no remote");
+  print("          branch at all (then it is pushed to origin and tracks it there);");
+  print("          refused for the current branch while it has uncommitted changes");
+  print("  r       Open GitHub's page for creating a pull request from it; refused");
+  print("          until it is pushed, with no unpushed commits (and, for the current");
+  print("          branch, no uncommitted changes)");
   print("  o       Open it on GitHub, when it is on a remote");
   print("  Delete  Delete it after confirming (warns about unpushed commits); a branch that");
   print("          is not fully merged needs a second confirmation");
@@ -2937,8 +3234,10 @@ void _printUsage() {
   print("                  [--author <name>]   ...only PRs whose author contains <name> (any case)");
   print("  check-prs [-i]                      List open PRs waiting on your review, across all orgs (requires gh)");
   print("            [--author <name>]         ...only PRs whose author contains <name> (any case)");
+  print("            [--mine]                  ...your own open PRs instead");
   print("            [--draft]                 ...your own open draft PRs instead");
-  print("  branches                            Pick a local branch to check out, open on GitHub or delete");
+  print("            [--show-ignored]          ...list (and un-ignore) the repos hidden with 'i' in -i");
+  print("  branches                            Pick a local branch to check out, push, open a PR for, or delete");
   print("  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree");
   print("              [-i]                   ...pick and order the branches from a list");
   print("  squash <message> [--base <branch>]  Squash the current branch's commits into one");

@@ -182,9 +182,10 @@ void main() {
     String line(String head, String name, [String upstream = '', String remote = '', String remoteRef = '', String track = '']) =>
         [head, 'refs/heads/$name', upstream, remote, remoteRef, track].join('\t');
 
-    test('leaves out the current branch', () {
+    test('marks the current branch', () {
       final branches = parseLocalBranches([line('*', 'main'), line(' ', 'other')].join('\n'), {});
-      expect(branches.map((b) => b.name), ['other']);
+      expect(branches.map((b) => b.name), ['main', 'other']);
+      expect(branches.map((b) => b.current), [true, false]);
     });
 
     test('reads the upstream', () {
@@ -212,6 +213,37 @@ void main() {
       final b = parseLocalBranches(line(' ', 'x'), {'refs/remotes/origin/y'}).single;
       expect(b.remoteRef, '');
       expect(b.remote, '');
+    });
+  });
+
+  group('pullRequestWebUrl', () {
+    test("opens GitHub's compare page for the branch", () {
+      expect(pullRequestWebUrl(RemoteRepo('github.com', 'o', 'r'), 'feature/x'),
+          'https://github.com/o/r/compare/feature/x?expand=1');
+    });
+  });
+
+  group('branchPushArgs', () {
+    test('pushes to the upstream branch', () {
+      const b = LocalBranch('x', remoteRef: 'refs/remotes/up/y', remoteName: 'up', remoteBranch: 'y');
+      expect(branchPushArgs(b, 'origin', hasUpstream: true), ['push', 'up', 'refs/heads/x:refs/heads/y']);
+    });
+
+    test('creates the remote branch and tracks it when there is none', () {
+      expect(branchPushArgs(const LocalBranch('x'), 'origin', hasUpstream: false),
+          ['push', '--set-upstream', 'origin', 'refs/heads/x:refs/heads/x']);
+    });
+
+    test("tracks origin's same-named branch when there is no upstream", () {
+      const b = LocalBranch('x', remoteRef: 'refs/remotes/origin/x', remoteName: 'origin', remoteBranch: 'x');
+      expect(branchPushArgs(b, 'origin', hasUpstream: false),
+          ['push', '--set-upstream', 'origin', 'refs/heads/x:refs/heads/x']);
+    });
+
+    test('recreates a gone upstream branch', () {
+      const b = LocalBranch('x', remoteRef: 'refs/remotes/origin/y', remoteName: 'origin', remoteBranch: 'y', gone: true);
+      expect(branchPushArgs(b, 'origin', hasUpstream: true),
+          ['push', '--set-upstream', 'origin', 'refs/heads/x:refs/heads/y']);
     });
   });
 
@@ -345,6 +377,29 @@ void main() {
       expect(parseSquashArgs(['msg', '--base']).error, isNotNull);
       expect(parseSquashArgs(['--base=', 'msg']).error, isNotNull);
       expect(parseSquashArgs(['--bogus', 'msg']).error, contains('--bogus'));
+    });
+  });
+  group('ignored repos', () {
+    test('round-trips through the yaml file', () {
+      final repos = ['1440-Messaging/ss-webhooks', 'octo.org/repo_name.js'];
+      expect(parseIgnoredRepos(ignoredReposToYaml(repos)), repos);
+    });
+
+    test('an empty list round-trips', () {
+      expect(parseIgnoredRepos(ignoredReposToYaml([])), isEmpty);
+    });
+
+    test('accepts a bare list and an empty file', () {
+      expect(parseIgnoredRepos('- a/b\n- c/d\n'), ['a/b', 'c/d']);
+      expect(parseIgnoredRepos(''), isEmpty);
+    });
+
+    test('drops blanks and case-insensitive duplicates', () {
+      expect(parseIgnoredRepos('repos:\n  - Org/Repo\n  - ""\n  - org/repo\n  - x/y\n'), ['Org/Repo', 'x/y']);
+    });
+
+    test('keys ignore case', () {
+      expect(ignoredRepoKey(ignoredRepoName('Org', 'Repo')), ignoredRepoKey('org/REPO'));
     });
   });
 }
