@@ -1307,6 +1307,7 @@ Future<_ReviewedPr> _checkPrFolder(
 
 Future<void> _prReviewCheckCommand(List<String> args) async {
   var prune = false;
+  var forcePrune = false;
   var interactive = false;
   var requestedOnly = false;
   String? author;
@@ -1327,6 +1328,11 @@ Future<void> _prReviewCheckCommand(List<String> args) async {
       prune = true;
       continue;
     }
+    if (arg == '--force-prune') {
+      prune = true;
+      forcePrune = true;
+      continue;
+    }
     if (arg == '-i') {
       interactive = true;
       continue;
@@ -1340,7 +1346,7 @@ Future<void> _prReviewCheckCommand(List<String> args) async {
     exit(1);
   }
   if (prune && interactive) {
-    _fail("--prune and -i cannot be used together");
+    _fail("${forcePrune ? '--force-prune' : '--prune'} and -i cannot be used together");
   }
 
   final home = getHomePath();
@@ -1410,7 +1416,7 @@ Future<void> _prReviewCheckCommand(List<String> args) async {
   print("\n${table.build()}");
 
   if (prune) {
-    _prunePrFolders(results.where((pr) => pr.finished).toList(), root);
+    _prunePrFolders(results.where((pr) => pr.finished).toList(), root, force: forcePrune);
   }
 }
 
@@ -1829,10 +1835,10 @@ Future<void> _runResumeScript(Directory dir, String folder) async {
   exit(await process.exitCode);
 }
 
-/// Deletes the folders of merged and closed pull requests after confirmation,
-/// keeping any whose clone has uncommitted changes, then removes parent
-/// folders left empty below [root].
-void _prunePrFolders(List<_ReviewedPr> finished, Directory root) {
+/// Deletes the folders of merged and closed pull requests after confirmation
+/// (or without asking when [force] is set), keeping any whose clone has
+/// uncommitted changes, then removes parent folders left empty below [root].
+void _prunePrFolders(List<_ReviewedPr> finished, Directory root, {bool force = false}) {
   if (finished.isEmpty) {
     print("Nothing to prune: no merged or closed pull requests");
     return;
@@ -1854,7 +1860,7 @@ void _prunePrFolders(List<_ReviewedPr> finished, Directory root) {
   for (final pr in toDelete) {
     print("  ${pr.folder}  (${pr.status})");
   }
-  if (!promptYes(toDelete.length == 1 ? "Delete this folder" : "Delete these ${toDelete.length} folders")) {
+  if (!force && !promptYes(toDelete.length == 1 ? "Delete this folder" : "Delete these ${toDelete.length} folders")) {
     print("Nothing deleted");
     return;
   }
@@ -1887,7 +1893,7 @@ void _deletePrFolder(Directory prDir, Directory root) {
 }
 
 void _printPrReviewCheckUsage() {
-  print("Usage: gitty pr-review-check [--author <name>] [--requested] [--prune | -i]");
+  print("Usage: gitty pr-review-check [--author <name>] [--requested] [--prune | --force-prune | -i]");
   print("");
   print("Finds the PR-<number> folders under ~/review-repos (as made by clone-pr) and");
   print("shows each pull request's URL, number, branch, author and current status, looked up with gh");
@@ -1898,12 +1904,15 @@ void _printPrReviewCheckUsage() {
   print("Options:");
   print("  --author <name>");
   print("              Only show pull requests whose author contains <name>,");
-  print("              ignoring case. With --prune, only those are offered.");
+  print("              ignoring case. With --prune or --force-prune, only those are pruned.");
   print("  --requested Only show pull requests whose Review column is 'requested'.");
-  print("              With --prune, only those are offered.");
+  print("              With --prune or --force-prune, only those are pruned.");
   print("  --prune     After the table, offer to delete the folders of merged and");
   print("              closed pull requests (and any parent folders left empty).");
   print("              Folders whose clone has uncommitted changes are kept.");
+  print("  --force-prune");
+  print("              Like --prune, but deletes the folders without asking.");
+  print("              Folders whose clone has uncommitted changes are still kept.");
   print("  -i          Pick a pull request with the arrow keys (or j/k) and press");
   print("              Enter to run its resume.sh, o to open it in the browser, or");
   print("              b to copy its branch name, or Delete to delete its folder");
@@ -3232,6 +3241,7 @@ void _printUsage() {
   print("  clone-branch [-d] [--claude]        Clone the current (pushed) branch into ~/review-repos/local/<owner>/<branch>/<repo>");
   print("  pr-review-check [--prune | -i]      Show the status of each PR cloned under ~/review-repos (requires gh)");
   print("                  [--author <name>]   ...only PRs whose author contains <name> (any case)");
+  print("                  [--force-prune]     ...prune without asking");
   print("  check-prs [-i]                      List open PRs waiting on your review, across all orgs (requires gh)");
   print("            [--author <name>]         ...only PRs whose author contains <name> (any case)");
   print("            [--mine]                  ...your own open PRs instead");
