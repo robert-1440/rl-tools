@@ -450,6 +450,63 @@ void _commitCommand(List<String> args) {
   print(result.stdout);
 }
 
+/// The tag tag-today puts on a commit made on [date]: vYYYY-MM-DD.
+String todayTagName(DateTime date) =>
+    "v${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
+
+/// The commit each tag is on according to `git ls-remote --tags` output:
+/// for an annotated tag, the commit it points to (its `^{}` line).
+Map<String, String> parseRemoteTags(String output) {
+  const prefix = 'refs/tags/';
+  final tags = <String, String>{};
+  final peeled = <String>{};
+  for (final line in output.split('\n')) {
+    final fields = line.trim().split(RegExp(r'\s+'));
+    if (fields.length != 2 || !fields[1].startsWith(prefix)) continue;
+    var name = fields[1].substring(prefix.length);
+    if (name.endsWith('^{}')) {
+      name = name.substring(0, name.length - 3);
+      tags[name] = fields[0];
+      peeled.add(name);
+    } else if (!peeled.contains(name)) {
+      tags[name] = fields[0];
+    }
+  }
+  return tags;
+}
+
+/// The `git for-each-ref refs/tags` format [parseTagsByCommit] reads: the
+/// tag's name, the object it points to, and for an annotated tag, its commit.
+const tagRefFormat = '%(refname:lstrip=2)%09%(objectname)%09%(*objectname)';
+
+/// The tags on each commit, sorted by name, from `git for-each-ref refs/tags
+/// --format=<tagRefFormat>` output.
+Map<String, List<String>> parseTagsByCommit(String output) {
+  final byCommit = <String, List<String>>{};
+  for (final line in output.split('\n')) {
+    final fields = line.split('\t');
+    if (fields.length < 2 || fields[0].isEmpty) continue;
+    final commit = fields.length > 2 && fields[2].isNotEmpty ? fields[2] : fields[1];
+    byCommit.putIfAbsent(commit, () => []).add(fields[0]);
+  }
+  for (final tags in byCommit.values) {
+    tags.sort();
+  }
+  return byCommit;
+}
+
+/// True for version tags like v1.2 or v2026-12-10: a v followed by a digit.
+bool isVersionTag(String tag) => RegExp(r'^v\d').hasMatch(tag);
+
+/// The version tags (see [isVersionTag]) in [tags] that are on [commit],
+/// sorted.
+List<String> versionTagsOn(Map<String, String> tags, String commit) =>
+    [for (final e in tags.entries) if (e.value == commit && isVersionTag(e.key)) e.key]..sort();
+
+/// The branch tag-today (and t in `branches`) tags, and that `branches`
+/// won't delete or open pull requests from.
+const _tagBranch = 'main';
+
 void tagTodayCommand(List<String> args) {
   if (args.isNotEmpty) {
     print("\x1b[31mError: tag-today command does not take any arguments\x1b[0m");
@@ -458,13 +515,12 @@ void tagTodayCommand(List<String> args) {
   }
   // Ensure the current branch is main
   String s = _executeGit(['branch', '--show-current']).trim();
-  if (s != 'main') {
-    print("\x1b[31mError: You must be on the 'main' branch to use tag-today\x1b[0m");
+  if (s != _tagBranch) {
+    print("\x1b[31mError: You must be on the '$_tagBranch' branch to use tag-today\x1b[0m");
     exit(1);
   }
 
-  final date = DateTime.now();
-  final tagName = "v${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
+  final tagName = todayTagName(DateTime.now());
   print("Creating/updating tag '$tagName' to current commit...");
   _executeGit(['tag', '-f', tagName]);
   _executeGit(['push', '-f', 'origin', tagName]);
@@ -1430,6 +1486,7 @@ String? keyForEscapeSequence(String params, int finalByte) {
       return params.isEmpty ? 'down' : (params == '1;2' ? 'shift-down' : null);
     case '~':
       if (params == '3') return 'delete';
+      if (params == '15') return 'f5';
       if (params == '21') return 'f10';
   }
   return null;
@@ -1466,8 +1523,8 @@ class _TerminalKeys {
   int _read() => _tty.readByteSync();
 
   /// Waits for a key: 'up', 'down', 'shift-up' (also K), 'shift-down' (also
-  /// J), 'enter', 'toggle' (space), 'tab', 'f10', 'open', 'copy-branch',
-  /// 'push', 'pull-request', 'ignore', 'ctrl-r', 'delete', 'yes', 'no', 'escape', 'quit', or null
+  /// J), 'enter', 'toggle' (space), 'tab', 'f5', 'f10', 'open', 'copy-branch',
+  /// 'push', 'pull-request', 'ignore', 'ctrl-r', 'merged', 'tag', 'delete', 'yes', 'no', 'escape', 'quit', or null
   /// for anything else. Both the
   /// backspace-style Delete key and forward delete give 'delete'.
   String? next() {
@@ -1503,6 +1560,12 @@ class _TerminalKeys {
         return 'ignore';
       case 18: // Ctrl+R
         return 'ctrl-r';
+      case 109: // m
+      case 77: // M
+        return 'merged';
+      case 116: // t
+      case 84: // T
+        return 'tag';
       case 127: // Delete (backspace)
       case 8:
         return 'delete';
@@ -1579,15 +1642,16 @@ class _PickOutcome {
         table = null;
 }
 
-/// The width [text] takes on screen, ignoring ANSI color codes.
-int _visibleLength(String text) => text.replaceAll(RegExp(r'\x1b\[[0-9;]*m'), '').runes.length;
+/// [text] as a hyperlink to [url], for terminals that support them (OSC 8);
+/// others show just [text].
+String terminalLink(String url, String text) => '\x1b]8;;$url\x1b\\$text\x1b]8;;\x1b\\';
 
 /// Draws [lines] in a yellow box, followed by a y/n prompt.
 List<String> _confirmBox(List<String> lines) {
   const prompt = '[y] Yes    [n] No';
-  final width = [prompt, ...lines].map(_visibleLength).reduce(max);
+  final width = [prompt, ...lines].map(visibleLength).reduce(max);
   String border(String text) => '\x1b[33m$text\x1b[0m';
-  String row(String text) => '${border('│')} $text${' ' * (width - _visibleLength(text))} ${border('│')}';
+  String row(String text) => '${border('│')} $text${' ' * (width - visibleLength(text))} ${border('│')}';
   final indent = ' ' * ((width - prompt.length) ~/ 2);
   return [
     border('┌─${'─' * width}─┐'),
@@ -1601,9 +1665,14 @@ List<String> _confirmBox(List<String> lines) {
 /// Shows [tableText] with one highlighted row that the arrow keys (or j/k)
 /// move; ESC or q exits. Any other recognized key ('enter', 'open',
 /// 'copy-branch', 'delete', ...) goes to [onKey] with the selected row's index,
-/// and returns null to ignore it. [hint] is shown under the table.
+/// and returns null to ignore it. [hint] is shown under the table, or when
+/// [hintFor] is given, what it returns for the selected row.
 Future<void> _pickFromTable(
-    String tableText, String hint, Future<_PickOutcome?> Function(String key, int index) onKey) async {
+  String tableText,
+  String hint,
+  Future<_PickOutcome?> Function(String key, int index) onKey, {
+  String Function(int index)? hintFor,
+}) async {
   final lines = tableText.split('\n').where((l) => l.isNotEmpty).toList();
   final header = lines.take(2).toList();
   final rows = lines.skip(2).toList();
@@ -1625,7 +1694,8 @@ Future<void> _pickFromTable(
     final footer = confirming != null
         ? _confirmBox(confirming.confirm!)
         : [
-            if (rows.isNotEmpty) '\x1b[2m$hint${rows.length > 1 ? '  (${selected + 1}/${rows.length})' : ''}\x1b[0m',
+            if (rows.isNotEmpty)
+              '\x1b[2m${hintFor?.call(selected) ?? hint}${rows.length > 1 ? '  (${selected + 1}/${rows.length})' : ''}\x1b[0m',
             message,
           ];
     final visible = min(rows.length, max(1, screenLines - header.length - footer.length - 1));
@@ -2311,7 +2381,17 @@ Future<void> _checkPrsCommand(List<String> args) async {
 
   await _pickFromTable(
       buildTable(), '↑/↓ select, Enter clone or resume, o open in browser, i ignore repo, Delete delete folder, Esc exit',
-      (key, index) async {
+      hintFor: (index) {
+    final reviewed = folders.containsKey(prs[index].key);
+    return [
+      '↑/↓ select',
+      reviewed ? 'Enter resume' : 'Enter clone',
+      'o open in browser',
+      'i ignore repo',
+      if (reviewed) 'Delete delete folder',
+      'Esc exit',
+    ].join(', ');
+  }, (key, index) async {
     final pr = prs[index];
     switch (key) {
       case 'open':
@@ -2421,27 +2501,42 @@ class LocalBranch {
   String get remote => remoteName.isEmpty ? '' : '$remoteName/$remoteBranch';
 }
 
-/// An open pull request from a branch, as found by [parseOpenPrsByBranch].
+/// A pull request from a branch, as found by [parsePrsByBranch].
 class BranchPr {
   final int number;
   final String url;
   final String owner;
   final String repo;
 
-  const BranchPr(this.number, this.url, this.owner, this.repo);
+  /// The commit the branch was at in the pull request (for a merged one,
+  /// when it was merged). Empty when unknown.
+  final String headOid;
+
+  /// The branch it targets (for a merged one, the branch it was merged
+  /// into). Empty when unknown.
+  final String base;
+
+  /// OPEN, MERGED or CLOSED, and how it is described in a Status column
+  /// (see [_describePrStatus]).
+  final String state;
+  final String status;
+
+  const BranchPr(this.number, this.url, this.owner, this.repo,
+      {this.headOid = '', this.base = '', this.state = '', this.status = ''});
 
   /// Matches [RequestedPr.key].
   String get key => '${owner.toLowerCase()}/${repo.toLowerCase()}#$number';
 }
 
-/// The `gh pr list --json` fields [parseOpenPrsByBranch] reads.
-const openPrFields = 'number,url,headRefName,isCrossRepository';
+/// The `gh pr list --json` fields [parsePrsByBranch] reads.
+const branchPrFields = 'number,url,headRefName,headRefOid,baseRefName,isCrossRepository,state,isDraft,reviewDecision';
 
-/// Parses `gh pr list --json <openPrFields>` output into the open pull
-/// requests by head branch name. Where a branch name has more than one,
-/// a pull request from the repository itself wins over one from a fork,
-/// then the lowest number.
-Map<String, BranchPr> parseOpenPrsByBranch(String json) {
+/// Parses `gh pr list --json <branchPrFields>` output into pull requests by
+/// head branch name, keeping only those in [state] (OPEN, MERGED or CLOSED)
+/// when it is given. Where a branch name has more than one, a pull request
+/// from the repository itself wins over one from a fork, then the lowest
+/// number, or with [newest] the highest.
+Map<String, BranchPr> parsePrsByBranch(String json, {bool newest = false, String? state}) {
   final decoded = jsonDecode(json);
   final byBranch = <String, BranchPr>{};
   final fromFork = <String, bool>{};
@@ -2452,6 +2547,8 @@ Map<String, BranchPr> parseOpenPrsByBranch(String json) {
     final number = pr['number'];
     final url = pr['url'];
     if (branch is! String || number is! int || url is! String) continue;
+    final prState = pr['state'] is String ? pr['state'] as String : '';
+    if (state != null && prState != state) continue;
     final match = urlPattern.firstMatch(url);
     if (match == null) continue;
     final fork = pr['isCrossRepository'] == true;
@@ -2459,9 +2556,15 @@ Map<String, BranchPr> parseOpenPrsByBranch(String json) {
     if (existing != null) {
       final existingFork = fromFork[branch]!;
       if (fork && !existingFork) continue;
-      if (fork == existingFork && existing.number < number) continue;
+      if (fork == existingFork && (newest ? existing.number > number : existing.number < number)) continue;
     }
-    byBranch[branch] = BranchPr(number, url, match.group(1)!, match.group(2)!);
+    final oid = pr['headRefOid'];
+    final base = pr['baseRefName'];
+    byBranch[branch] = BranchPr(number, url, match.group(1)!, match.group(2)!,
+        headOid: oid is String ? oid : '',
+        base: base is String ? base : '',
+        state: prState,
+        status: _describePrStatus(Map<String, dynamic>.from(pr)));
     fromFork[branch] = fork;
   }
   return byBranch;
@@ -2562,26 +2665,68 @@ Future<void> _branchesCommand(List<String> args) async {
 
   var branches = <LocalBranch>[];
   var ahead = <int?>[];
+  // Whether the working tree had uncommitted changes at the last load, for
+  // the legend; the keys themselves check again.
+  var dirty = false;
+  // The local tags on each branch's commit, by branch name.
+  var branchTags = <String, List<String>>{};
   final upstreams = <String>{};
 
-  // Open pull requests, by head branch. Without gh (or a GitHub remote)
-  // the PR column stays empty.
-  print("Looking up open pull requests...");
+  // The repository's pull requests by head branch: open ones, and the
+  // newest merged (into any branch) and closed ones. Without gh (or a
+  // GitHub remote) the PR columns stay empty.
   var prs = <String, BranchPr>{};
-  final prList = _runGh(['pr', 'list', '--state', 'open', '--limit', '500', '--json', openPrFields]);
-  if (prList.exitCode == 0) {
-    try {
-      prs = parseOpenPrsByBranch(prList.stdout.toString());
-    } on FormatException {
-      // Leave the column empty.
+  var mergedPrs = <String, BranchPr>{};
+  var closedPrs = <String, BranchPr>{};
+  // Looks the pull requests up again, returning why it couldn't, if it
+  // couldn't (keeping what it had).
+  String? loadPrs() {
+    final prList = _runGh(['pr', 'list', '--state', 'all', '--limit', '1000', '--json', branchPrFields]);
+    if (prList.exitCode != 0) {
+      final err = prList.stderr.toString().trim().split('\n').first;
+      return 'Unable to look up pull requests${err.isEmpty ? '' : ': $err'}';
     }
-  } else {
-    final err = prList.stderr.toString().trim().split('\n').first;
-    print("\x1b[33mUnable to look up pull requests${err.isEmpty ? '' : ': $err'}\x1b[0m");
+    final json = prList.stdout.toString();
+    try {
+      prs = parsePrsByBranch(json, state: 'OPEN');
+      mergedPrs = parsePrsByBranch(json, state: 'MERGED', newest: true);
+      closedPrs = parsePrsByBranch(json, state: 'CLOSED', newest: true);
+    } on FormatException {
+      return 'Unable to read the pull requests gh returned';
+    }
+    return null;
   }
-  // A branch's pull request is the one from its remote branch, or else
-  // from a branch of the same name.
-  BranchPr? prFor(LocalBranch b) => prs[b.remoteBranch.isEmpty ? b.name : b.remoteBranch];
+
+  print("Looking up pull requests...");
+  final prError = loadPrs();
+  if (prError != null) print("\x1b[33m$prError\x1b[0m");
+  String prBranch(LocalBranch b) => b.remoteBranch.isEmpty ? b.name : b.remoteBranch;
+  BranchPr? prFor(LocalBranch b) => prs[prBranch(b)];
+  // A branch with an open pull request isn't treated as merged, even if an
+  // earlier one from it was.
+  BranchPr? mergedPrFor(LocalBranch b) => prFor(b) == null ? mergedPrs[prBranch(b)] : null;
+  // The pull request to show for [b]: its open one, or else its newest
+  // merged or closed one.
+  BranchPr? shownPrFor(LocalBranch b) {
+    final open = prFor(b);
+    if (open != null) return open;
+    final merged = mergedPrs[prBranch(b)];
+    final closed = closedPrs[prBranch(b)];
+    if (merged == null || closed == null) return merged ?? closed;
+    return closed.number > merged.number ? closed : merged;
+  }
+  // The repository's default branch (such as main), which m never deletes,
+  // or empty when origin doesn't say.
+  final defaultBranch = (_gitOutput(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']) ?? '')
+      .trim()
+      .replaceFirst(RegExp(r'^origin/'), '');
+  // Whether m can clean up after [b]'s merged pull request.
+  String? branchCommit(LocalBranch b) => _gitOutput(['rev-parse', '--verify', '--quiet', 'refs/heads/${b.name}']);
+
+  bool canCleanUp(LocalBranch b) {
+    final merged = mergedPrFor(b);
+    return merged != null && merged.base.isNotEmpty && merged.base != b.name && b.name != defaultBranch;
+  }
 
   // Reads the branches, and how many commits each has that its remote
   // branch doesn't, returning the table to show.
@@ -2592,6 +2737,13 @@ Future<void> _branchesCommand(List<String> args) async {
         .toSet();
     final output = _executeGit(['for-each-ref', 'refs/heads', '--format=$localBranchFormat']);
     branches = parseLocalBranches(output, originRefs);
+    dirty = _worktreeHasChanges();
+    final tagsByCommit = parseTagsByCommit(_gitOutput(['for-each-ref', 'refs/tags', '--format=$tagRefFormat']) ?? '');
+    branchTags = {
+      for (final line in (_gitOutput(['for-each-ref', 'refs/heads', '--format=%(refname:lstrip=2)%09%(objectname)']) ?? '')
+          .split('\n'))
+        if (line.contains('\t')) line.split('\t')[0]: tagsByCommit[line.split('\t')[1]] ?? const [],
+    };
     upstreams
       ..clear()
       ..addAll((_gitOutput(['for-each-ref', 'refs/heads', '--format=%(refname:lstrip=2)%09%(upstream)']) ?? '')
@@ -2607,15 +2759,21 @@ Future<void> _branchesCommand(List<String> args) async {
       ..addColumn('branch', displayName: 'Branch')
       ..addColumn('remote', displayName: 'Remote')
       ..addColumn('ahead', displayName: 'Ahead')
-      ..addColumn('pr', displayName: 'PR');
+      ..addColumn('tags', displayName: 'Tags')
+      ..addColumn('pr', displayName: 'PR')
+      ..addColumn('prBase', displayName: 'PR Base')
+      ..addColumn('prStatus', displayName: 'PR Status');
     for (var i = 0; i < branches.length; i++) {
       final b = branches[i];
-      final pr = prFor(b);
+      final pr = shownPrFor(b);
       table.addRow({
         'branch': b.current ? '${b.name} (current)' : b.name,
         'remote': b.gone ? '${b.remote} (gone)' : b.remote,
         'ahead': ahead[i]?.toString() ?? '',
-        'pr': pr == null ? '' : '#${pr.number}',
+        'tags': (branchTags[b.name] ?? const []).join(', '),
+        'pr': pr == null ? '' : terminalLink(pr.url, '#${pr.number}'),
+        'prBase': pr?.base ?? '',
+        'prStatus': pr?.status ?? '',
       });
     }
     return table.build();
@@ -2631,10 +2789,36 @@ Future<void> _branchesCommand(List<String> args) async {
   _PickOutcome error(String text) => _PickOutcome.message('\x1b[31m$text\x1b[0m');
   String commits(int n) => '$n commit${n == 1 ? '' : 's'}';
 
+  // The keys that do something for the branch at [index].
+  String hintFor(int index) {
+    final b = branches[index];
+    final unpushed = ahead[index] ?? 0;
+    final blockedByChanges = b.current && dirty;
+    return [
+      '↑/↓ select',
+      if (!b.current && !dirty) 'Enter checkout',
+      if (!blockedByChanges && (!b.onRemote || unpushed > 0)) 'p push',
+      if (b.name != _tagBranch && b.onRemote && unpushed == 0 && !blockedByChanges && prFor(b) == null)
+        'r open pull request',
+      if (b.name == _tagBranch && b.onRemote && unpushed == 0 && !(branchTags[b.name] ?? []).any(isVersionTag))
+        't tag ${todayTagName(DateTime.now())}',
+      if (prFor(b) != null) 'Ctrl+R review PR with Claude',
+      if (canCleanUp(b) && !dirty) 'm clean up merged',
+      if (shownPrFor(b) != null)
+        'o open PR #${shownPrFor(b)!.number}'
+      else if (b.onRemote)
+        'o open on GitHub',
+      if (!b.current && b.name != _tagBranch) 'Delete delete',
+      'F5 refresh',
+      'Esc exit',
+    ].join(', ');
+  }
+
   await _pickFromTable(
       initial,
       '↑/↓ select, Enter checkout, p push, r open pull request, Ctrl+R review PR with Claude, '
-          'o open on GitHub, Delete delete, Esc exit',
+          'm clean up merged, o open on GitHub, Delete delete, F5 refresh, Esc exit',
+      hintFor: hintFor,
       (key, index) async {
     final branch = branches[index];
     final unpushed = ahead[index];
@@ -2642,10 +2826,69 @@ Future<void> _branchesCommand(List<String> args) async {
     _PickOutcome deleted() => _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', table: load());
 
     switch (key) {
+      case 'f5':
+        final err = loadPrs();
+        final table = load();
+        if (branches.isEmpty) return _PickOutcome.finish(() async => print("No local branches"));
+        return err == null
+            ? _PickOutcome.message('\x1b[32mRefreshed\x1b[0m', table: table)
+            : _PickOutcome.message('\x1b[33m$err\x1b[0m', table: table);
+
       case 'ctrl-r':
         final pr = prFor(branch);
         if (pr == null) return warn('${branch.name} has no open pull request');
         return _resumeOrClonePr(pr.key, pr.url, _reviewFolders(_reviewReposRoot()));
+
+      case 'merged':
+        final merged = mergedPrFor(branch);
+        if (merged == null) {
+          return warn(prFor(branch) != null
+              ? '${branch.name} has an open pull request'
+              : '${branch.name} has no merged pull request');
+        }
+        if (!canCleanUp(branch)) {
+          return warn(branch.name == defaultBranch
+              ? "${branch.name} is the default branch; it can't be cleaned up"
+              : "Unable to tell which branch pull request #${merged.number} was merged into");
+        }
+        final base = merged.base;
+        if (_worktreeHasChanges()) {
+          return warn('The current branch has uncommitted changes; commit or stash them first');
+        }
+        final tip = _gitOutput(['rev-parse', 'refs/heads/${branch.name}']) ?? '';
+        final changedSince = merged.headOid.isNotEmpty && tip != merged.headOid;
+        return _PickOutcome.confirm([
+          '${branch.name} was merged into $base by pull request #${merged.number}.',
+          'Check out $base, pull --rebase, and delete ${branch.name}?',
+          if (changedSince)
+            '\x1b[31mWarning: ${branch.name} is not at the commit that was merged; '
+                'commits made since will be lost\x1b[0m',
+        ], () async {
+          stdout.write('\x1b[1A\r\x1b[2K\x1b[2mgit switch $base ...\x1b[0m\n');
+          final switched = Process.runSync('git', ['switch', base], stderrEncoding: utf8);
+          if (switched.exitCode != 0) {
+            return error(_gitErrorLine(switched.stderr.toString(), 'Unable to check out $base'));
+          }
+          stdout.write('\x1b[1A\r\x1b[2K\x1b[2mgit pull --rebase ...\x1b[0m\n');
+          final pulled = Process.runSync('git', ['pull', '--rebase'],
+              stderrEncoding: utf8, environment: {'GIT_TERMINAL_PROMPT': '0'});
+          if (pulled.exitCode != 0) {
+            return _PickOutcome.message(
+                '\x1b[31mOn $base, but pull --rebase failed (${branch.name} not deleted): '
+                '${_gitErrorLine(pulled.stderr.toString(), 'git pull failed')}\x1b[0m',
+                table: load());
+          }
+          // -D: a squash or rebase merge leaves the branch looking unmerged.
+          final deleted = Process.runSync('git', ['branch', '-D', branch.name], stderrEncoding: utf8);
+          if (deleted.exitCode != 0) {
+            return _PickOutcome.message(
+                '\x1b[31mOn an up-to-date $base, but unable to delete ${branch.name}: '
+                '${_gitErrorLine(deleted.stderr.toString(), 'git branch -D failed')}\x1b[0m',
+                table: load());
+          }
+          return _PickOutcome.message(
+              '\x1b[32mOn an up-to-date $base; deleted ${branch.name}\x1b[0m', table: load());
+        });
 
       case 'enter':
         if (branch.current) return warn('Already on ${branch.name}');
@@ -2658,12 +2901,65 @@ Future<void> _branchesCommand(List<String> args) async {
         });
 
       case 'open':
+        // The PR column's pull request when there is one, else the branch.
+        final shown = shownPrFor(branch);
+        if (shown != null) return _PickOutcome.message(_openInBrowser(shown.url));
         if (!branch.onRemote) return warn('${branch.name} is not on a remote');
         final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
         if (remote == null) return warn('Unable to work out the URL of ${branch.remoteName}');
         return _PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
 
+      case 'tag':
+        if (branch.name != _tagBranch) return warn('Only $_tagBranch can be tagged');
+        if (!branch.onRemote) return warn('${branch.name} is not on a remote; push it first (p)');
+        if (unpushed == null || unpushed > 0) {
+          return warn(unpushed == null
+              ? 'Unable to tell whether ${branch.name} has unpushed commits'
+              : '${branch.name} has ${commits(unpushed)} not pushed to ${branch.remote}; push first (p)');
+        }
+        final commit = branchCommit(branch);
+        if (commit == null) return error('Unable to find the commit ${branch.name} is on');
+        final tagName = todayTagName(DateTime.now());
+        // What origin has, since that's where the tag is going.
+        final remoteTags = Process.runSync('git', ['ls-remote', '--tags', branch.remoteName, 'refs/tags/v*'],
+            stdoutEncoding: utf8, stderrEncoding: utf8, environment: {'GIT_TERMINAL_PROMPT': '0'});
+        if (remoteTags.exitCode != 0) {
+          return error('Unable to check ${branch.remoteName}\'s tags: '
+              '${_gitErrorLine(remoteTags.stderr.toString(), 'git ls-remote failed')}');
+        }
+        final tags = parseRemoteTags(remoteTags.stdout.toString());
+        final existing = versionTagsOn(tags, commit);
+        if (existing.isNotEmpty) {
+          return warn('${branch.name} (${commit.substring(0, 7)}) is already tagged ${existing.join(', ')} '
+              'on ${branch.remoteName}');
+        }
+        final remoteTag = tags[tagName];
+        final short = commit.substring(0, 7);
+        return _PickOutcome.confirm([
+          'Tag ${branch.name} ($short) as \x1b[1m$tagName\x1b[0m and push it to ${branch.remoteName}?',
+          if (remoteTag != null)
+            '\x1b[33m$tagName is on ${remoteTag.substring(0, 7)} on ${branch.remoteName}; it will be moved\x1b[0m',
+        ], () async {
+          final tagged = Process.runSync('git', ['tag', '-f', tagName, commit], stderrEncoding: utf8);
+          if (tagged.exitCode != 0) {
+            return error(_gitErrorLine(tagged.stderr.toString(), 'Unable to create $tagName'));
+          }
+          stdout.write('\x1b[1A\r\x1b[2K\x1b[2mgit push -f ${branch.remoteName} $tagName ...\x1b[0m\n');
+          final pushed = Process.runSync('git', ['push', '-f', branch.remoteName, 'refs/tags/$tagName'],
+              stderrEncoding: utf8, environment: {'GIT_TERMINAL_PROMPT': '0'});
+          if (pushed.exitCode != 0) {
+            return _PickOutcome.message(
+                '\x1b[31mTagged $tagName locally, but the push failed: '
+                '${_gitErrorLine(pushed.stderr.toString(), 'git push failed')}\x1b[0m',
+                table: load());
+          }
+          return _PickOutcome.message(
+              '\x1b[32mTagged ${branch.name} ($short) $tagName and pushed it to ${branch.remoteName}\x1b[0m',
+              table: load());
+        });
+
       case 'pull-request':
+        if (branch.name == _tagBranch) return warn("Pull requests aren't opened from $_tagBranch");
         if (!branch.onRemote) return warn('${branch.name} is not on a remote; push it first (p)');
         if (branch.current && _worktreeHasChanges()) {
           return warn('${branch.name} has uncommitted changes; commit them and push first');
@@ -2701,6 +2997,7 @@ Future<void> _branchesCommand(List<String> args) async {
         return _PickOutcome.message('\x1b[32mPushed ${branch.name} to $remoteName/$target\x1b[0m', table: load());
 
       case 'delete':
+        if (branch.name == _tagBranch) return warn("$_tagBranch can't be deleted here");
         if (branch.current) return warn("${branch.name} is the current branch; it can't be deleted");
         return _PickOutcome.confirm([
           'Delete branch ${branch.name}?',
@@ -2736,23 +3033,36 @@ void _printBranchesUsage() {
   print("");
   print("Lists the local branches, the current one marked, with each one's remote");
   print("branch (its upstream, or else origin's branch of the same name), how many");
-  print("commits it has that the remote branch doesn't, and the number of its open");
-  print("pull request, if any (looked up with gh). Pick one with the arrow keys");
-  print("(or j/k):");
+  print("commits it has that the remote branch doesn't, the tags on its latest commit,");
+  print("and its pull request, if any, with the branch it targets (or was merged into)");
+  print("and its status: its open one, or else its newest merged or closed one (looked");
+  print("up with gh). Pick one with the arrow keys (or j/k):");
   print("");
   print("  Enter   Check it out; refused while the current branch has uncommitted changes");
   print("  p       Push it, when it has commits its remote branch doesn't or no remote");
   print("          branch at all (then it is pushed to origin and tracks it there);");
   print("          refused for the current branch while it has uncommitted changes");
-  print("  r       Open GitHub's page for creating a pull request from it; refused");
+  print("  t       On main: tag it with today's date (vYYYY-MM-DD, as tag-today does)");
+  print("          and push the tag, after confirming; refused while main has unpushed");
+  print("          commits or its commit already has a version tag (v followed by a");
+  print("          digit) on origin");
+  print("  r       Open GitHub's page for creating a pull request from it (not main); refused");
   print("          until it is pushed, with no unpushed commits (and, for the current");
   print("          branch, no uncommitted changes)");
   print("  Ctrl+R  Review its open pull request with Claude, as Enter does in");
   print("          check-prs -i: run resume.sh in its ~/review-repos folder, or else");
   print("          clone it there with 'clone-pr --claude'");
-  print("  o       Open it on GitHub, when it is on a remote");
-  print("  Delete  Delete it after confirming (warns about unpushed commits); a branch that");
+  print("  m       For a branch whose pull request was merged: check out the branch");
+  print("          it was merged into, pull --rebase, and delete the branch, after");
+  print("          confirming (warns if it has moved since it was merged); refused");
+  print("          while the current branch has uncommitted changes, and never offered");
+  print("          for the repository's default branch");
+  print("  o       Open its pull request (the one in the PR column, which is also a");
+  print("          link in terminals that support them) in the browser,");
+  print("          or when it has none, the branch on GitHub, when it is on a remote");
+  print("  Delete  Delete it (not main) after confirming (warns about unpushed commits); a branch that");
   print("          is not fully merged needs a second confirmation");
+  print("  F5      Refresh: look up the pull requests and read the branches again");
   print("  Esc, q  Exit");
 }
 
@@ -3375,8 +3685,12 @@ void _printUsage() {
   print("            [--mine]                  ...your own open PRs instead");
   print("            [--draft]                 ...your own open draft PRs instead");
   print("            [--show-ignored]          ...list (and un-ignore) the repos hidden with 'i' in -i");
-  print("  branches                            Pick a local branch to check out, push, open a PR for, review, or delete");
-  print("  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree");
+  print(
+    "  branches                            Pick a local branch to check out, push, open a PR for, review, clean up, or delete",
+  );
+  print(
+    "  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree",
+  );
   print("              [-i]                   ...pick and order the branches from a list");
   print("  squash <message> [--base <branch>]  Squash the current branch's commits into one");
   print("  projects <action>                   Manage projects");

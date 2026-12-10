@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:rl_tools/gitty.dart';
+import 'package:rl_tools/src/cli/util.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -261,6 +262,7 @@ void main() {
       expect(keyForEscapeSequence('1;2', 'A'.codeUnitAt(0)), 'shift-up');
       expect(keyForEscapeSequence('1;2', 'B'.codeUnitAt(0)), 'shift-down');
       expect(keyForEscapeSequence('3', '~'.codeUnitAt(0)), 'delete');
+      expect(keyForEscapeSequence('15', '~'.codeUnitAt(0)), 'f5');
       expect(keyForEscapeSequence('21', '~'.codeUnitAt(0)), 'f10');
     });
 
@@ -402,29 +404,121 @@ void main() {
       expect(ignoredRepoKey(ignoredRepoName('Org', 'Repo')), ignoredRepoKey('org/REPO'));
     });
   });
-  group('parseOpenPrsByBranch', () {
+  group('parsePrsByBranch', () {
     String pr(int n, String branch, {bool fork = false}) =>
         '{"number":$n,"url":"https://github.com/Org/Repo/pull/$n","headRefName":"$branch","isCrossRepository":$fork}';
 
     test('maps branches to their pull requests', () {
-      final prs = parseOpenPrsByBranch('[${pr(5, 'feature/x')},${pr(7, 'fix')}]');
+      final prs = parsePrsByBranch('[${pr(5, 'feature/x')},${pr(7, 'fix')}]');
       expect(prs.keys, unorderedEquals(['feature/x', 'fix']));
       expect(prs['feature/x']!.number, 5);
       expect(prs['feature/x']!.key, 'org/repo#5');
     });
 
     test('prefers a pull request from the repository over a fork', () {
-      expect(parseOpenPrsByBranch('[${pr(3, 'main', fork: true)},${pr(9, 'main')}]')['main']!.number, 9);
-      expect(parseOpenPrsByBranch('[${pr(9, 'main')},${pr(3, 'main', fork: true)}]')['main']!.number, 9);
+      expect(parsePrsByBranch('[${pr(3, 'main', fork: true)},${pr(9, 'main')}]')['main']!.number, 9);
+      expect(parsePrsByBranch('[${pr(9, 'main')},${pr(3, 'main', fork: true)}]')['main']!.number, 9);
     });
 
     test('otherwise prefers the lowest number', () {
-      expect(parseOpenPrsByBranch('[${pr(9, 'b')},${pr(4, 'b')}]')['b']!.number, 4);
+      expect(parsePrsByBranch('[${pr(9, 'b')},${pr(4, 'b')}]')['b']!.number, 4);
+    });
+
+    test('with newest, prefers the highest number', () {
+      expect(parsePrsByBranch('[${pr(4, 'b')},${pr(9, 'b')}]', newest: true)['b']!.number, 9);
+    });
+
+    test('reads the head commit and base branch', () {
+      final json = '[{"number":1,"url":"https://github.com/o/r/pull/1","headRefName":"b","headRefOid":"abc",'
+          '"baseRefName":"develop"}]';
+      expect(parsePrsByBranch(json)['b']!.headOid, 'abc');
+      expect(parsePrsByBranch(json)['b']!.base, 'develop');
+      expect(parsePrsByBranch('[${pr(2, 'c')}]')['c']!.headOid, '');
+      expect(parsePrsByBranch('[${pr(2, 'c')}]')['c']!.base, '');
+    });
+
+    test('filters by state and describes the status', () {
+      const json = '['
+          '{"number":1,"url":"https://github.com/o/r/pull/1","headRefName":"b","state":"MERGED"},'
+          '{"number":2,"url":"https://github.com/o/r/pull/2","headRefName":"b","state":"OPEN",'
+          '"reviewDecision":"APPROVED"},'
+          '{"number":3,"url":"https://github.com/o/r/pull/3","headRefName":"c","state":"OPEN","isDraft":true}]';
+      expect(parsePrsByBranch(json, state: 'MERGED')['b']!.number, 1);
+      expect(parsePrsByBranch(json, state: 'MERGED')['b']!.status, 'MERGED');
+      expect(parsePrsByBranch(json, state: 'OPEN')['b']!.status, 'OPEN (approved)');
+      expect(parsePrsByBranch(json, state: 'OPEN')['c']!.status, 'OPEN (draft)');
+      expect(parsePrsByBranch(json, state: 'CLOSED'), isEmpty);
     });
 
     test('skips malformed entries', () {
-      expect(parseOpenPrsByBranch('[{"number":1},{"number":"x","url":"u","headRefName":"b"}]'), isEmpty);
-      expect(parseOpenPrsByBranch('{}'), isEmpty);
+      expect(parsePrsByBranch('[{"number":1},{"number":"x","url":"u","headRefName":"b"}]'), isEmpty);
+      expect(parsePrsByBranch('{}'), isEmpty);
+    });
+  });
+  group('terminalLink', () {
+    test('wraps the text in an OSC 8 hyperlink', () {
+      expect(terminalLink('https://x/1', '#1'), '\x1b]8;;https://x/1\x1b\\#1\x1b]8;;\x1b\\');
+    });
+
+    test('takes only the text\'s width', () {
+      expect(visibleLength(terminalLink('https://x/1', '#1')), 2);
+      expect(visibleLength('\x1b[33m#1\x1b[0m'), 2);
+    });
+
+    test('keeps table columns aligned', () {
+      final table = (TableBuilder()
+            ..addColumn('pr', displayName: 'PR')
+            ..addColumn('status', displayName: 'Status')
+            ..addRow({'pr': terminalLink('https://x/58', '#58'), 'status': 'OPEN'})
+            ..addRow({'pr': '', 'status': 'none'}))
+          .build()
+          .split('\n')
+          .map(visibleLength)
+          .where((n) => n > 0)
+          .toSet();
+      expect(table, hasLength(1));
+    });
+  });
+  group('todayTagName', () {
+    test('pads the month and day', () {
+      expect(todayTagName(DateTime(2026, 3, 7)), 'v2026-03-07');
+      expect(todayTagName(DateTime(2026, 12, 10)), 'v2026-12-10');
+    });
+  });
+
+  group('parseRemoteTags', () {
+    test('reads lightweight tags', () {
+      expect(parseRemoteTags('abc\trefs/tags/v1\ndef\trefs/tags/v2\n'), {'v1': 'abc', 'v2': 'def'});
+    });
+
+    test('uses the commit an annotated tag points to', () {
+      expect(parseRemoteTags('tagobj\trefs/tags/v1\ncommit1\trefs/tags/v1^{}\n'), {'v1': 'commit1'});
+      expect(parseRemoteTags('commit1\trefs/tags/v1^{}\ntagobj\trefs/tags/v1\n'), {'v1': 'commit1'});
+    });
+
+    test('is empty for no tags', () {
+      expect(parseRemoteTags(''), isEmpty);
+    });
+  });
+
+  group('versionTagsOn', () {
+    test('finds only version tags on the commit', () {
+      final tags = {'v2026-12-10': 'a', 'v1.0': 'a', 'very-old': 'a', 'release': 'a', 'v2': 'b'};
+      expect(versionTagsOn(tags, 'a'), ['v1.0', 'v2026-12-10']);
+      expect(versionTagsOn(tags, 'c'), isEmpty);
+    });
+  });
+  group('parseTagsByCommit', () {
+    test('groups tags by commit, using an annotated tag\'s commit', () {
+      final tags = parseTagsByCommit('v2\tc1\t\nv1\ttagobj\tc1\nother\tc2\t\n');
+      expect(tags, {
+        'c1': ['v1', 'v2'],
+        'c2': ['other'],
+      });
+    });
+
+    test('is empty for no tags', () {
+      expect(parseTagsByCommit(''), isEmpty);
     });
   });
 }

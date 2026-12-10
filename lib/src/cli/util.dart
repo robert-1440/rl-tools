@@ -260,20 +260,29 @@ _Cell _toCell(dynamic value) {
   return _Cell(stringValue, value is int || value is double);
 }
 
+/// Terminal escape sequences that take no room on screen: colors and other
+/// CSI sequences, and OSC sequences such as hyperlinks.
+final _escapeSequence = RegExp(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)');
+
+/// The width [text] takes on screen, ignoring terminal escape sequences.
+int visibleLength(String text) => text.replaceAll(_escapeSequence, '').runes.length;
+
 class _Cell {
   final String value;
 
   final bool numeric;
 
+  /// The width on screen, which escape sequences don't count towards.
   final int length;
 
-  _Cell(this.value, this.numeric) : length = value.length;
+  _Cell(this.value, this.numeric) : length = visibleLength(value);
 
   void format(StringBuffer sb, int width) {
+    final padding = ' ' * max(0, width - length);
     if (numeric) {
-      sb.write(value.padLeft(width));
+      sb.write('$padding$value');
     } else {
-      sb.write(value.padRight(width));
+      sb.write('$value$padding');
     }
   }
 }
