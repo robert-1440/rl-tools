@@ -2282,7 +2282,8 @@ Future<void> _checkPrsCommand(List<String> args) async {
     return;
   }
 
-  await _pickFromTable(buildTable(), '↑/↓ select, Enter clone or resume, o open in browser, i ignore repo, Esc exit',
+  await _pickFromTable(
+      buildTable(), '↑/↓ select, Enter clone or resume, o open in browser, i ignore repo, Delete delete folder, Esc exit',
       (key, index) async {
     final pr = prs[index];
     switch (key) {
@@ -2307,6 +2308,30 @@ Future<void> _checkPrsCommand(List<String> args) async {
           return _resumeOutcome(dir, display(dir.path));
         }
         return _PickOutcome.finish(() => _clonePrCommand(['--claude', pr.url]));
+      case 'delete':
+        final dir = folders[pr.key];
+        if (dir == null) {
+          return _PickOutcome.message('\x1b[33mThis pull request has no review folder to delete\x1b[0m');
+        }
+        final folder = display(dir.path);
+        // The pull request stays listed, just no longer reviewed.
+        void forget() => folders.removeWhere((_, d) => d.path == dir.path);
+        if (!dir.existsSync()) {
+          forget();
+          return _PickOutcome.message('\x1b[33m$folder no longer exists\x1b[0m', table: buildTable());
+        }
+        return _PickOutcome.confirm([
+          'Delete $folder?',
+          if (_hasUncommittedChanges(dir)) '\x1b[31mWarning: its clone has uncommitted changes\x1b[0m',
+        ], () async {
+          try {
+            _deletePrFolder(dir, root);
+          } on FileSystemException catch (e) {
+            return _PickOutcome.message('\x1b[31mUnable to delete $folder: ${e.message}\x1b[0m');
+          }
+          forget();
+          return _PickOutcome.message('\x1b[32mDeleted $folder\x1b[0m', table: buildTable());
+        });
     }
     return null;
   });
@@ -2335,7 +2360,9 @@ void _printCheckPrsUsage() {
   print("              otherwise runs 'clone-pr --claude' on it; o opens it in the");
   print("              browser; i ignores its repository from now on (adding it to");
   print("              ~/.gitty/ignored-repos.yaml) and hides that repository's");
-  print("              pull requests; Esc or q exits.");
+  print("              pull requests; Delete deletes the pull request's review");
+  print("              folder (when Reviewed is 'yes') after confirmation, warning");
+  print("              if its clone has uncommitted changes; Esc or q exits.");
   print("  --show-ignored");
   print("              List the ignored repositories. Delete stops ignoring the");
   print("              selected one (after confirmation), o opens it in the browser,");
