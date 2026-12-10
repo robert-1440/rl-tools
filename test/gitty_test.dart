@@ -402,4 +402,29 @@ void main() {
       expect(ignoredRepoKey(ignoredRepoName('Org', 'Repo')), ignoredRepoKey('org/REPO'));
     });
   });
+  group('parseOpenPrsByBranch', () {
+    String pr(int n, String branch, {bool fork = false}) =>
+        '{"number":$n,"url":"https://github.com/Org/Repo/pull/$n","headRefName":"$branch","isCrossRepository":$fork}';
+
+    test('maps branches to their pull requests', () {
+      final prs = parseOpenPrsByBranch('[${pr(5, 'feature/x')},${pr(7, 'fix')}]');
+      expect(prs.keys, unorderedEquals(['feature/x', 'fix']));
+      expect(prs['feature/x']!.number, 5);
+      expect(prs['feature/x']!.key, 'org/repo#5');
+    });
+
+    test('prefers a pull request from the repository over a fork', () {
+      expect(parseOpenPrsByBranch('[${pr(3, 'main', fork: true)},${pr(9, 'main')}]')['main']!.number, 9);
+      expect(parseOpenPrsByBranch('[${pr(9, 'main')},${pr(3, 'main', fork: true)}]')['main']!.number, 9);
+    });
+
+    test('otherwise prefers the lowest number', () {
+      expect(parseOpenPrsByBranch('[${pr(9, 'b')},${pr(4, 'b')}]')['b']!.number, 4);
+    });
+
+    test('skips malformed entries', () {
+      expect(parseOpenPrsByBranch('[{"number":1},{"number":"x","url":"u","headRefName":"b"}]'), isEmpty);
+      expect(parseOpenPrsByBranch('{}'), isEmpty);
+    });
+  });
 }

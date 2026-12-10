@@ -1467,7 +1467,7 @@ class _TerminalKeys {
 
   /// Waits for a key: 'up', 'down', 'shift-up' (also K), 'shift-down' (also
   /// J), 'enter', 'toggle' (space), 'tab', 'f10', 'open', 'copy-branch',
-  /// 'push', 'pull-request', 'ignore', 'delete', 'yes', 'no', 'escape', 'quit', or null
+  /// 'push', 'pull-request', 'ignore', 'ctrl-r', 'delete', 'yes', 'no', 'escape', 'quit', or null
   /// for anything else. Both the
   /// backspace-style Delete key and forward delete give 'delete'.
   String? next() {
@@ -1501,6 +1501,8 @@ class _TerminalKeys {
       case 105: // i
       case 73: // I
         return 'ignore';
+      case 18: // Ctrl+R
+        return 'ctrl-r';
       case 127: // Delete (backspace)
       case 8:
         return 'delete';
@@ -2121,6 +2123,39 @@ Future<void> _showIgnoredRepos() async {
   });
 }
 
+/// Where clone-pr puts its clones.
+Directory _reviewReposRoot() => Directory(_joinPath([getHomePath(), 'review-repos']));
+
+/// The PR folders clone-pr made under [root], by [RequestedPr.key].
+Map<String, Directory> _reviewFolders(Directory root) {
+  final folders = <String, Directory>{};
+  if (root.existsSync()) {
+    for (final dir in _findPrFolders(root)..sort((a, b) => a.path.compareTo(b.path))) {
+      for (final key in _prFolderKeys(dir)) {
+        folders.putIfAbsent(key, () => dir);
+      }
+    }
+  }
+  return folders;
+}
+
+/// [path] with the home directory shown as ~.
+String _displayPath(String path) {
+  final home = getHomePath();
+  return path.startsWith('$home/') ? '~${path.substring(home.length)}' : path;
+}
+
+/// Runs the review folder's resume.sh for the pull request at [url] (whose
+/// [RequestedPr.key] is [key]) when there is one, and otherwise clones it
+/// with `clone-pr --claude`.
+_PickOutcome _resumeOrClonePr(String key, String url, Map<String, Directory> folders) {
+  final dir = folders[key];
+  if (dir != null) {
+    return _resumeOutcome(dir, _displayPath(dir.path));
+  }
+  return _PickOutcome.finish(() => _clonePrCommand(['--claude', url]));
+}
+
 Future<void> _checkPrsCommand(List<String> args) async {
   var interactive = false;
   var drafts = false;
@@ -2242,17 +2277,9 @@ Future<void> _checkPrsCommand(List<String> args) async {
   }
 
   // Match each pull request to a folder made by clone-pr, if there is one.
-  final home = getHomePath();
-  final root = Directory(_joinPath([home, 'review-repos']));
-  final folders = <String, Directory>{};
-  if (root.existsSync()) {
-    for (final dir in _findPrFolders(root)..sort((a, b) => a.path.compareTo(b.path))) {
-      for (final key in _prFolderKeys(dir)) {
-        folders.putIfAbsent(key, () => dir);
-      }
-    }
-  }
-  String display(String path) => path.startsWith('$home/') ? '~${path.substring(home.length)}' : path;
+  final root = _reviewReposRoot();
+  final folders = _reviewFolders(root);
+  final display = _displayPath;
 
   String buildTable() {
     final table = TableBuilder()
@@ -2303,11 +2330,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
         // With no pull requests left the picker ends, showing the message.
         return _PickOutcome.message(message, table: buildTable());
       case 'enter':
-        final dir = folders[pr.key];
-        if (dir != null) {
-          return _resumeOutcome(dir, display(dir.path));
-        }
-        return _PickOutcome.finish(() => _clonePrCommand(['--claude', pr.url]));
+        return _resumeOrClonePr(pr.key, pr.url, folders);
       case 'delete':
         final dir = folders[pr.key];
         if (dir == null) {
@@ -2396,6 +2419,52 @@ class LocalBranch {
 
   /// The remote branch for display, such as `origin/x`.
   String get remote => remoteName.isEmpty ? '' : '$remoteName/$remoteBranch';
+}
+
+/// An open pull request from a branch, as found by [parseOpenPrsByBranch].
+class BranchPr {
+  final int number;
+  final String url;
+  final String owner;
+  final String repo;
+
+  const BranchPr(this.number, this.url, this.owner, this.repo);
+
+  /// Matches [RequestedPr.key].
+  String get key => '${owner.toLowerCase()}/${repo.toLowerCase()}#$number';
+}
+
+/// The `gh pr list --json` fields [parseOpenPrsByBranch] reads.
+const openPrFields = 'number,url,headRefName,isCrossRepository';
+
+/// Parses `gh pr list --json <openPrFields>` output into the open pull
+/// requests by head branch name. Where a branch name has more than one,
+/// a pull request from the repository itself wins over one from a fork,
+/// then the lowest number.
+Map<String, BranchPr> parseOpenPrsByBranch(String json) {
+  final decoded = jsonDecode(json);
+  final byBranch = <String, BranchPr>{};
+  final fromFork = <String, bool>{};
+  if (decoded is! List) return byBranch;
+  final urlPattern = RegExp(r'^https?://[^/]+/([^/]+)/([^/]+)/pull/(\d+)');
+  for (final pr in decoded.whereType<Map>()) {
+    final branch = pr['headRefName'];
+    final number = pr['number'];
+    final url = pr['url'];
+    if (branch is! String || number is! int || url is! String) continue;
+    final match = urlPattern.firstMatch(url);
+    if (match == null) continue;
+    final fork = pr['isCrossRepository'] == true;
+    final existing = byBranch[branch];
+    if (existing != null) {
+      final existingFork = fromFork[branch]!;
+      if (fork && !existingFork) continue;
+      if (fork == existingFork && existing.number < number) continue;
+    }
+    byBranch[branch] = BranchPr(number, url, match.group(1)!, match.group(2)!);
+    fromFork[branch] = fork;
+  }
+  return byBranch;
 }
 
 /// The `git for-each-ref` format [parseLocalBranches] reads.
@@ -2495,6 +2564,25 @@ Future<void> _branchesCommand(List<String> args) async {
   var ahead = <int?>[];
   final upstreams = <String>{};
 
+  // Open pull requests, by head branch. Without gh (or a GitHub remote)
+  // the PR column stays empty.
+  print("Looking up open pull requests...");
+  var prs = <String, BranchPr>{};
+  final prList = _runGh(['pr', 'list', '--state', 'open', '--limit', '500', '--json', openPrFields]);
+  if (prList.exitCode == 0) {
+    try {
+      prs = parseOpenPrsByBranch(prList.stdout.toString());
+    } on FormatException {
+      // Leave the column empty.
+    }
+  } else {
+    final err = prList.stderr.toString().trim().split('\n').first;
+    print("\x1b[33mUnable to look up pull requests${err.isEmpty ? '' : ': $err'}\x1b[0m");
+  }
+  // A branch's pull request is the one from its remote branch, or else
+  // from a branch of the same name.
+  BranchPr? prFor(LocalBranch b) => prs[b.remoteBranch.isEmpty ? b.name : b.remoteBranch];
+
   // Reads the branches, and how many commits each has that its remote
   // branch doesn't, returning the table to show.
   String load() {
@@ -2518,13 +2606,16 @@ Future<void> _branchesCommand(List<String> args) async {
     final table = TableBuilder()
       ..addColumn('branch', displayName: 'Branch')
       ..addColumn('remote', displayName: 'Remote')
-      ..addColumn('ahead', displayName: 'Ahead');
+      ..addColumn('ahead', displayName: 'Ahead')
+      ..addColumn('pr', displayName: 'PR');
     for (var i = 0; i < branches.length; i++) {
       final b = branches[i];
+      final pr = prFor(b);
       table.addRow({
         'branch': b.current ? '${b.name} (current)' : b.name,
         'remote': b.gone ? '${b.remote} (gone)' : b.remote,
         'ahead': ahead[i]?.toString() ?? '',
+        'pr': pr == null ? '' : '#${pr.number}',
       });
     }
     return table.build();
@@ -2542,7 +2633,8 @@ Future<void> _branchesCommand(List<String> args) async {
 
   await _pickFromTable(
       initial,
-      '↑/↓ select, Enter checkout, p push, r open pull request, o open on GitHub, Delete delete, Esc exit',
+      '↑/↓ select, Enter checkout, p push, r open pull request, Ctrl+R review PR with Claude, '
+          'o open on GitHub, Delete delete, Esc exit',
       (key, index) async {
     final branch = branches[index];
     final unpushed = ahead[index];
@@ -2550,6 +2642,11 @@ Future<void> _branchesCommand(List<String> args) async {
     _PickOutcome deleted() => _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', table: load());
 
     switch (key) {
+      case 'ctrl-r':
+        final pr = prFor(branch);
+        if (pr == null) return warn('${branch.name} has no open pull request');
+        return _resumeOrClonePr(pr.key, pr.url, _reviewFolders(_reviewReposRoot()));
+
       case 'enter':
         if (branch.current) return warn('Already on ${branch.name}');
         if (_worktreeHasChanges()) {
@@ -2638,8 +2735,9 @@ void _printBranchesUsage() {
   print("Usage: gitty branches");
   print("");
   print("Lists the local branches, the current one marked, with each one's remote");
-  print("branch (its upstream, or else origin's branch of the same name) and how many");
-  print("commits it has that the remote branch doesn't. Pick one with the arrow keys");
+  print("branch (its upstream, or else origin's branch of the same name), how many");
+  print("commits it has that the remote branch doesn't, and the number of its open");
+  print("pull request, if any (looked up with gh). Pick one with the arrow keys");
   print("(or j/k):");
   print("");
   print("  Enter   Check it out; refused while the current branch has uncommitted changes");
@@ -2649,6 +2747,9 @@ void _printBranchesUsage() {
   print("  r       Open GitHub's page for creating a pull request from it; refused");
   print("          until it is pushed, with no unpushed commits (and, for the current");
   print("          branch, no uncommitted changes)");
+  print("  Ctrl+R  Review its open pull request with Claude, as Enter does in");
+  print("          check-prs -i: run resume.sh in its ~/review-repos folder, or else");
+  print("          clone it there with 'clone-pr --claude'");
   print("  o       Open it on GitHub, when it is on a remote");
   print("  Delete  Delete it after confirming (warns about unpushed commits); a branch that");
   print("          is not fully merged needs a second confirmation");
@@ -3274,7 +3375,7 @@ void _printUsage() {
   print("            [--mine]                  ...your own open PRs instead");
   print("            [--draft]                 ...your own open draft PRs instead");
   print("            [--show-ignored]          ...list (and un-ignore) the repos hidden with 'i' in -i");
-  print("  branches                            Pick a local branch to check out, push, open a PR for, or delete");
+  print("  branches                            Pick a local branch to check out, push, open a PR for, review, or delete");
   print("  merge-local <new> <b1> <b2> ...     Create branch <new> merging <b1>, <b2>, ... without touching the working tree");
   print("              [-i]                   ...pick and order the branches from a list");
   print("  squash <message> [--base <branch>]  Squash the current branch's commits into one");
