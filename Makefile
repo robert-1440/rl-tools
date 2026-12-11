@@ -8,7 +8,7 @@ CSV=$(SRC)support/csv/
 STANDARD=pubspec.yaml $(CLI)processor.dart $(CLI)mapper.dart $(CLI)util.dart $(DIST)
 
 
-.PHONY: all tests ggrep gitcheck check_imports mkd mkenv ee gitty
+.PHONY: all tests ggrep gitcheck check_imports mkd mkenv ee gitty backup-logs win-list
 
 all: tests build
 
@@ -33,6 +33,10 @@ ee: $(BIN)ee
 zipcmp: $(BIN)zipcmp
 
 gitty: $(BIN)gitty
+
+backup-logs: $(BIN)backup-logs
+
+win-list: $(BIN)win-list
 
 check_imports: $(DIST)check_imports
 
@@ -63,7 +67,13 @@ $(BIN)ee: $(STANDARD) $(LIB)exec_env.dart $(CLI)exec.dart $(CLI)util.dart $(CLI)
 $(BIN)zipcmp: $(STANDARD) $(LIB)zipcmp.dart
 	@dart compile exe -o $(BIN)zipcmp $(LIB)zipcmp.dart
 
-$(BIN)gitty: $(STANDARD) $(LIB)gitty.dart
+$(BIN)gitty: $(STANDARD) $(LIB)gitty.dart $(CLI)picker.dart
 	@dart compile exe -o $(BIN)gitty bin/gitty.dart
 
-build: ggrep gitcheck check_imports mkd mkenv ee csv zipcmp gitty
+$(BIN)backup-logs: $(STANDARD) $(LIB)backup_logs.dart bin/backup_logs.dart
+	@dart compile exe -o $(BIN)backup-logs bin/backup_logs.dart
+
+$(BIN)win-list: $(STANDARD) $(LIB)win_list.dart $(CLI)picker.dart bin/win_list.dart
+	@dart compile exe -o $(BIN)win-list bin/win_list.dart
+
+build: ggrep gitcheck check_imports mkd mkenv ee csv zipcmp gitty backup-logs win-list

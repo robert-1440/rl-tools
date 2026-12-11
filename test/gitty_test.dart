@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:rl_tools/gitty.dart';
+import 'package:rl_tools/src/cli/picker.dart';
 import 'package:rl_tools/src/cli/util.dart';
 import 'package:test/test.dart';
 

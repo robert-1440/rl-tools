@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:rl_tools/src/cli/picker.dart';
 import 'package:rl_tools/src/cli/util.dart';
 import 'package:yaml/yaml.dart';
 
@@ -1476,337 +1477,16 @@ Future<void> _prReviewCheckCommand(List<String> args) async {
   }
 }
 
-/// The key named by the escape sequence `ESC [ <params> <finalByte>` (or
-/// `ESC O ...`), as [_TerminalKeys.next] names keys, or null for others.
-String? keyForEscapeSequence(String params, int finalByte) {
-  switch (String.fromCharCode(finalByte)) {
-    case 'A':
-      return params.isEmpty ? 'up' : (params == '1;2' ? 'shift-up' : null);
-    case 'B':
-      return params.isEmpty ? 'down' : (params == '1;2' ? 'shift-down' : null);
-    case '~':
-      if (params == '3') return 'delete';
-      if (params == '15') return 'f5';
-      if (params == '21') return 'f10';
-  }
-  return null;
-}
-
-/// Reads single keys from the controlling terminal. While open, the terminal
-/// is unbuffered and silent, with a short read timeout so that a lone ESC can
-/// be told apart from the start of an arrow key's escape sequence.
-class _TerminalKeys {
-  final RandomAccessFile _tty;
-  final String _savedMode;
-
-  _TerminalKeys._(this._tty, this._savedMode);
-
-  /// Returns null when there is no terminal to read from.
-  static _TerminalKeys? open() {
-    final saved = _stty(['-g']);
-    if (saved == null) return null;
-    // -isig: Ctrl-C arrives as a key, so the terminal is always restored.
-    if (_stty(['-icanon', '-echo', '-isig', 'min', '0', 'time', '1']) == null) return null;
-    try {
-      return _TerminalKeys._(File('/dev/tty').openSync(), saved);
-    } on FileSystemException {
-      _stty([saved]);
-      return null;
-    }
-  }
-
-  static String? _stty(List<String> args) {
-    final result = Process.runSync('sh', ['-c', 'stty "\$@" < /dev/tty', 'stty', ...args], stdoutEncoding: utf8);
-    return result.exitCode == 0 ? result.stdout.toString().trim() : null;
-  }
-
-  int _read() => _tty.readByteSync();
-
-  /// Waits for a key: 'up', 'down', 'shift-up' (also K), 'shift-down' (also
-  /// J), 'enter', 'toggle' (space), 'tab', 'f5', 'f10', 'open', 'copy-branch',
-  /// 'push', 'pull-request', 'ignore', 'ctrl-r', 'merged', 'tag', 'delete', 'yes', 'no', 'escape', 'quit', or null
-  /// for anything else. Both the
-  /// backspace-style Delete key and forward delete give 'delete'.
-  String? next() {
-    var byte = _read();
-    while (byte < 0) {
-      byte = _read();
-    }
-    switch (byte) {
-      case 13:
-      case 10:
-        return 'enter';
-      case 3:
-      case 113: // q
-        return 'quit';
-      case 107: // k
-        return 'up';
-      case 106: // j
-        return 'down';
-      case 111: // o
-      case 79: // O
-        return 'open';
-      case 98: // b
-      case 66: // B
-        return 'copy-branch';
-      case 112: // p
-      case 80: // P
-        return 'push';
-      case 114: // r
-      case 82: // R
-        return 'pull-request';
-      case 105: // i
-      case 73: // I
-        return 'ignore';
-      case 18: // Ctrl+R
-        return 'ctrl-r';
-      case 109: // m
-      case 77: // M
-        return 'merged';
-      case 116: // t
-      case 84: // T
-        return 'tag';
-      case 127: // Delete (backspace)
-      case 8:
-        return 'delete';
-      case 121: // y
-      case 89: // Y
-        return 'yes';
-      case 110: // n
-      case 78: // N
-        return 'no';
-      case 32:
-        return 'toggle';
-      case 9:
-        return 'tab';
-      case 75: // K
-        return 'shift-up';
-      case 74: // J
-        return 'shift-down';
-      case 27:
-        final second = _read();
-        if (second < 0) return 'escape';
-        if (second != 91 && second != 79) return null; // '[' or 'O'
-        // Parameter bytes up to the final byte, as in ESC [ 1 ; 2 A.
-        final params = StringBuffer();
-        for (;;) {
-          final next = _read();
-          if (next < 0) return null;
-          if (next >= 0x40 && next <= 0x7e) return keyForEscapeSequence(params.toString(), next);
-          params.writeCharCode(next);
-        }
-    }
-    return null;
-  }
-
-  void close() {
-    _tty.closeSync();
-    _stty([_savedMode]);
-  }
-}
-
-/// What a key press in [_pickFromTable] leads to: a line to show under the
-/// table, or an action to run once the terminal has been restored.
-class _PickOutcome {
-  final String message;
-  final Future<void> Function()? then;
-
-  /// Lines for a confirmation box; when set, [onConfirm] runs on y. What it
-  /// returns may itself be another confirmation.
-  final List<String>? confirm;
-  final Future<_PickOutcome> Function()? onConfirm;
-
-  /// Drops the selected row from the table.
-  final bool removeRow;
-
-  /// Replaces the whole table (header included) with this text, keeping the
-  /// selected row number where it can.
-  final String? table;
-
-  const _PickOutcome.message(this.message, {this.removeRow = false, this.table})
-      : then = null,
-        confirm = null,
-        onConfirm = null;
-  const _PickOutcome.finish(Future<void> Function() this.then)
-      : message = '',
-        confirm = null,
-        onConfirm = null,
-        removeRow = false,
-        table = null;
-
-  /// Asks a yes/no question in a box over the picker; any key but y cancels.
-  const _PickOutcome.confirm(List<String> this.confirm, Future<_PickOutcome> Function() this.onConfirm)
-      : message = '',
-        then = null,
-        removeRow = false,
-        table = null;
-}
-
 /// [text] as a hyperlink to [url], for terminals that support them (OSC 8);
 /// others show just [text].
 String terminalLink(String url, String text) => '\x1b]8;;$url\x1b\\$text\x1b]8;;\x1b\\';
-
-/// Draws [lines] in a yellow box, followed by a y/n prompt.
-List<String> _confirmBox(List<String> lines) {
-  const prompt = '[y] Yes    [n] No';
-  final width = [prompt, ...lines].map(visibleLength).reduce(max);
-  String border(String text) => '\x1b[33m$text\x1b[0m';
-  String row(String text) => '${border('│')} $text${' ' * (width - visibleLength(text))} ${border('│')}';
-  final indent = ' ' * ((width - prompt.length) ~/ 2);
-  return [
-    border('┌─${'─' * width}─┐'),
-    for (final line in lines) row(line),
-    row(''),
-    row('$indent\x1b[1m$prompt\x1b[0m'),
-    border('└─${'─' * width}─┘'),
-  ];
-}
-
-/// Shows [tableText] with one highlighted row that the arrow keys (or j/k)
-/// move; ESC or q exits. Any other recognized key ('enter', 'open',
-/// 'copy-branch', 'delete', ...) goes to [onKey] with the selected row's index,
-/// and returns null to ignore it. [hint] is shown under the table, or when
-/// [hintFor] is given, what it returns for the selected row. The row at
-/// [initialIndex] starts out selected.
-Future<void> _pickFromTable(
-  String tableText,
-  String hint,
-  Future<_PickOutcome?> Function(String key, int index) onKey, {
-  String Function(int index)? hintFor,
-  int initialIndex = 0,
-}) async {
-  final lines = tableText.split('\n').where((l) => l.isNotEmpty).toList();
-  final header = lines.take(2).toList();
-  final rows = lines.skip(2).toList();
-  if (rows.isEmpty) return;
-
-  final keys = _TerminalKeys.open();
-  if (keys == null) {
-    _fail("-i needs a terminal");
-  }
-
-  final screenLines = stdout.hasTerminal ? stdout.terminalLines : 24;
-  var selected = initialIndex.clamp(0, rows.length - 1);
-  var top = 0;
-  var message = '';
-  var drawn = 0;
-  _PickOutcome? confirming;
-
-  void draw() {
-    final footer = confirming != null
-        ? _confirmBox(confirming.confirm!)
-        : [
-            if (rows.isNotEmpty)
-              '\x1b[2m${hintFor?.call(selected) ?? hint}${rows.length > 1 ? '  (${selected + 1}/${rows.length})' : ''}\x1b[0m',
-            message,
-          ];
-    final visible = min(rows.length, max(1, screenLines - header.length - footer.length - 1));
-    if (selected < top) top = selected;
-    if (selected >= top + visible) top = selected - visible + 1;
-    if (top + visible > rows.length) top = max(0, rows.length - visible);
-    final out = StringBuffer();
-    // Back to the top of the last drawing, clearing it all: the table may
-    // have shrunk.
-    if (drawn > 0) out.write('\x1b[${drawn}A');
-    out.write('\r\x1b[J');
-    for (final line in header) {
-      out.write('$line\n');
-    }
-    for (var i = top; i < top + visible; i++) {
-      out.write(i == selected ? '\x1b[7m${rows[i]}\x1b[0m\n' : '${rows[i]}\n');
-    }
-    for (final line in footer) {
-      out.write('$line\n');
-    }
-    drawn = header.length + visible + footer.length;
-    stdout.write(out);
-  }
-
-  void apply(_PickOutcome outcome) {
-    message = outcome.message;
-    if (outcome.removeRow) {
-      rows.removeAt(selected);
-      if (selected >= rows.length) selected = rows.length - 1;
-    }
-    final table = outcome.table;
-    if (table != null) {
-      final lines = table.split('\n').where((l) => l.isNotEmpty).toList();
-      // An empty table (no rows left) keeps the old header.
-      if (lines.isNotEmpty) {
-        header
-          ..clear()
-          ..addAll(lines.take(2));
-      }
-      rows
-        ..clear()
-        ..addAll(lines.skip(2));
-      selected = min(selected, rows.length - 1);
-    }
-  }
-
-  stdout.write('\n\x1b[?25l');
-  Future<void> Function()? then;
-  try {
-    while (rows.isNotEmpty) {
-      draw();
-      final key = keys.next();
-      if (key == null) continue;
-      final pending = confirming;
-      if (pending != null) {
-        confirming = null;
-        message = '';
-        if (key == 'yes') {
-          final outcome = await pending.onConfirm!();
-          // A confirmation can lead to another, such as a force delete.
-          if (outcome.confirm != null) {
-            confirming = outcome;
-          } else {
-            apply(outcome);
-          }
-        }
-        continue;
-      }
-      switch (key) {
-        case 'up':
-          selected = (selected - 1 + rows.length) % rows.length;
-          message = '';
-        case 'down':
-          selected = (selected + 1) % rows.length;
-          message = '';
-        case 'escape':
-        case 'quit':
-          return;
-        default:
-          final outcome = await onKey(key, selected);
-          if (outcome == null) break;
-          if (outcome.then != null) {
-            then = outcome.then;
-            return;
-          }
-          if (outcome.confirm != null) {
-            confirming = outcome;
-            break;
-          }
-          apply(outcome);
-      }
-    }
-    // Every row is gone; show the final message under the header.
-    draw();
-  } finally {
-    keys.close();
-    stdout.write('\x1b[?25h');
-    if (then != null) {
-      await then();
-    }
-  }
-}
 
 /// The pull request picker for `pr-review-check -i`. Enter runs the pull
 /// request's resume.sh, o opens it in the browser, b copies its branch name,
 /// and Delete deletes its folder (under [root]) after confirmation.
 Future<void> _pickPrToResume(List<_ReviewedPr> prs, String tableText, Directory root) {
   final remaining = [...prs];
-  return _pickFromTable(
+  return pickFromTable(
       tableText, '↑/↓ select, Enter resume, o open in browser, b copy branch, Delete delete folder, Esc exit',
       (key, index) async {
     final pr = remaining[index];
@@ -1814,24 +1494,24 @@ Future<void> _pickPrToResume(List<_ReviewedPr> prs, String tableText, Directory 
       case 'enter':
         return _resumeOutcome(pr.dir, pr.folder);
       case 'open':
-        return _PickOutcome.message(_openInBrowser(pr.url));
+        return PickOutcome.message(_openInBrowser(pr.url));
       case 'copy-branch':
-        return _PickOutcome.message(await _copyToClipboard(pr.branch, 'branch name'));
+        return PickOutcome.message(await _copyToClipboard(pr.branch, 'branch name'));
       case 'delete':
         if (!pr.dir.existsSync()) {
-          return _PickOutcome.message('\x1b[33m${pr.folder} no longer exists\x1b[0m');
+          return PickOutcome.message('\x1b[33m${pr.folder} no longer exists\x1b[0m');
         }
-        return _PickOutcome.confirm([
+        return PickOutcome.confirm([
           'Delete ${pr.folder}?',
           if (_hasUncommittedChanges(pr.dir)) '\x1b[31mWarning: its clone has uncommitted changes\x1b[0m',
         ], () async {
           try {
             _deletePrFolder(pr.dir, root);
           } on FileSystemException catch (e) {
-            return _PickOutcome.message('\x1b[31mUnable to delete ${pr.folder}: ${e.message}\x1b[0m');
+            return PickOutcome.message('\x1b[31mUnable to delete ${pr.folder}: ${e.message}\x1b[0m');
           }
           remaining.removeAt(index);
-          return _PickOutcome.message('\x1b[32mDeleted ${pr.folder}\x1b[0m', removeRow: true);
+          return PickOutcome.message('\x1b[32mDeleted ${pr.folder}\x1b[0m', removeRow: true);
         });
     }
     return null;
@@ -1839,11 +1519,11 @@ Future<void> _pickPrToResume(List<_ReviewedPr> prs, String tableText, Directory 
 }
 
 /// Runs the resume.sh in [dir] once the picker closes, or explains why not.
-_PickOutcome _resumeOutcome(Directory dir, String folder) {
+PickOutcome _resumeOutcome(Directory dir, String folder) {
   if (File(_joinPath([dir.path, 'resume.sh'])).existsSync()) {
-    return _PickOutcome.finish(() => _runResumeScript(dir, folder));
+    return PickOutcome.finish(() => _runResumeScript(dir, folder));
   }
-  return _PickOutcome.message('\x1b[33mNo resume.sh in $folder\x1b[0m');
+  return PickOutcome.message('\x1b[33mNo resume.sh in $folder\x1b[0m');
 }
 
 /// Opens [url] in the default browser, returning a line describing the result.
@@ -2174,19 +1854,19 @@ Future<void> _showIgnoredRepos() async {
     print("\n${buildTable()}");
     return;
   }
-  await _pickFromTable(buildTable(), '↑/↓ select, Delete stop ignoring, o open in browser, Esc exit', (key, index) async {
+  await pickFromTable(buildTable(), '↑/↓ select, Delete stop ignoring, o open in browser, Esc exit', (key, index) async {
     final name = repos[index];
     switch (key) {
       case 'open':
-        return _PickOutcome.message(_openInBrowser('https://github.com/$name'));
+        return PickOutcome.message(_openInBrowser('https://github.com/$name'));
       case 'delete':
-        return _PickOutcome.confirm(['Stop ignoring \x1b[1m$name\x1b[0m?'], () async {
+        return PickOutcome.confirm(['Stop ignoring \x1b[1m$name\x1b[0m?'], () async {
           // Re-read the file in case another gitty changed it meanwhile.
           final current = _loadIgnoredRepos()
             ..removeWhere((r) => ignoredRepoKey(r) == ignoredRepoKey(name));
           _saveIgnoredRepos(current);
           repos.removeAt(index);
-          return _PickOutcome.message(
+          return PickOutcome.message(
               repos.isEmpty ? "No repositories are ignored any more" : "\x1b[32m$name is no longer ignored\x1b[0m",
               removeRow: true);
         });
@@ -2220,12 +1900,12 @@ String _displayPath(String path) {
 /// Runs the review folder's resume.sh for the pull request at [url] (whose
 /// [RequestedPr.key] is [key]) when there is one, and otherwise clones it
 /// with `clone-pr --claude`.
-_PickOutcome _resumeOrClonePr(String key, String url, Map<String, Directory> folders) {
+PickOutcome _resumeOrClonePr(String key, String url, Map<String, Directory> folders) {
   final dir = folders[key];
   if (dir != null) {
     return _resumeOutcome(dir, _displayPath(dir.path));
   }
-  return _PickOutcome.finish(() => _clonePrCommand(['--claude', url]));
+  return PickOutcome.finish(() => _clonePrCommand(['--claude', url]));
 }
 
 Future<void> _checkPrsCommand(List<String> args) async {
@@ -2381,7 +2061,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
     return;
   }
 
-  await _pickFromTable(
+  await pickFromTable(
       buildTable(), '↑/↓ select, Enter clone or resume, o open in browser, i ignore repo, Delete delete folder, Esc exit',
       hintFor: (index) {
     final reviewed = folders.containsKey(prs[index].key);
@@ -2397,7 +2077,7 @@ Future<void> _checkPrsCommand(List<String> args) async {
     final pr = prs[index];
     switch (key) {
       case 'open':
-        return _PickOutcome.message(_openInBrowser(pr.url));
+        return PickOutcome.message(_openInBrowser(pr.url));
       case 'ignore':
         final name = ignoredRepoName(pr.owner, pr.repo);
         final repos = _loadIgnoredRepos();
@@ -2410,32 +2090,32 @@ Future<void> _checkPrsCommand(List<String> args) async {
         final message = "\x1b[32mIgnoring $name\x1b[0m (hid $removed pull request${removed == 1 ? '' : 's'}; "
             "undo with check-prs --show-ignored)";
         // With no pull requests left the picker ends, showing the message.
-        return _PickOutcome.message(message, table: buildTable());
+        return PickOutcome.message(message, table: buildTable());
       case 'enter':
         return _resumeOrClonePr(pr.key, pr.url, folders);
       case 'delete':
         final dir = folders[pr.key];
         if (dir == null) {
-          return _PickOutcome.message('\x1b[33mThis pull request has no review folder to delete\x1b[0m');
+          return PickOutcome.message('\x1b[33mThis pull request has no review folder to delete\x1b[0m');
         }
         final folder = display(dir.path);
         // The pull request stays listed, just no longer reviewed.
         void forget() => folders.removeWhere((_, d) => d.path == dir.path);
         if (!dir.existsSync()) {
           forget();
-          return _PickOutcome.message('\x1b[33m$folder no longer exists\x1b[0m', table: buildTable());
+          return PickOutcome.message('\x1b[33m$folder no longer exists\x1b[0m', table: buildTable());
         }
-        return _PickOutcome.confirm([
+        return PickOutcome.confirm([
           'Delete $folder?',
           if (_hasUncommittedChanges(dir)) '\x1b[31mWarning: its clone has uncommitted changes\x1b[0m',
         ], () async {
           try {
             _deletePrFolder(dir, root);
           } on FileSystemException catch (e) {
-            return _PickOutcome.message('\x1b[31mUnable to delete $folder: ${e.message}\x1b[0m');
+            return PickOutcome.message('\x1b[31mUnable to delete $folder: ${e.message}\x1b[0m');
           }
           forget();
-          return _PickOutcome.message('\x1b[32mDeleted $folder\x1b[0m', table: buildTable());
+          return PickOutcome.message('\x1b[32mDeleted $folder\x1b[0m', table: buildTable());
         });
     }
     return null;
@@ -2812,8 +2492,8 @@ Future<void> _branchesCommand(List<String> args) async {
     return;
   }
 
-  _PickOutcome warn(String text) => _PickOutcome.message('\x1b[33m$text\x1b[0m');
-  _PickOutcome error(String text) => _PickOutcome.message('\x1b[31m$text\x1b[0m');
+  PickOutcome warn(String text) => PickOutcome.message('\x1b[33m$text\x1b[0m');
+  PickOutcome error(String text) => PickOutcome.message('\x1b[31m$text\x1b[0m');
   String commits(int n) => '$n commit${n == 1 ? '' : 's'}';
 
   // The keys that do something for the branch at [index].
@@ -2841,7 +2521,7 @@ Future<void> _branchesCommand(List<String> args) async {
     ].join(', ');
   }
 
-  await _pickFromTable(
+  await pickFromTable(
       initial,
       '↑/↓ select, Enter checkout, p push, r open pull request, Ctrl+R review PR with Claude, '
           'm clean up merged, o open on GitHub, Delete delete, F5 refresh, Esc exit',
@@ -2851,16 +2531,16 @@ Future<void> _branchesCommand(List<String> args) async {
     final branch = branches[index];
     final unpushed = ahead[index];
 
-    _PickOutcome deleted() => _PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', table: load());
+    PickOutcome deleted() => PickOutcome.message('\x1b[32mDeleted branch ${branch.name}\x1b[0m', table: load());
 
     switch (key) {
       case 'f5':
         final err = loadPrs();
         final table = load();
-        if (branches.isEmpty) return _PickOutcome.finish(() async => print("No local branches"));
+        if (branches.isEmpty) return PickOutcome.finish(() async => print("No local branches"));
         return err == null
-            ? _PickOutcome.message('\x1b[32mRefreshed\x1b[0m', table: table)
-            : _PickOutcome.message('\x1b[33m$err\x1b[0m', table: table);
+            ? PickOutcome.message('\x1b[32mRefreshed\x1b[0m', table: table)
+            : PickOutcome.message('\x1b[33m$err\x1b[0m', table: table);
 
       case 'ctrl-r':
         final pr = prFor(branch);
@@ -2885,7 +2565,7 @@ Future<void> _branchesCommand(List<String> args) async {
         }
         final tip = _gitOutput(['rev-parse', 'refs/heads/${branch.name}']) ?? '';
         final changedSince = merged.headOid.isNotEmpty && tip != merged.headOid;
-        return _PickOutcome.confirm([
+        return PickOutcome.confirm([
           '${branch.name} was merged into $base by pull request #${merged.number}.',
           'Check out $base, pull --rebase, and delete ${branch.name}?',
           if (changedSince)
@@ -2901,7 +2581,7 @@ Future<void> _branchesCommand(List<String> args) async {
           final pulled = Process.runSync('git', ['pull', '--rebase'],
               stderrEncoding: utf8, environment: {'GIT_TERMINAL_PROMPT': '0'});
           if (pulled.exitCode != 0) {
-            return _PickOutcome.message(
+            return PickOutcome.message(
                 '\x1b[31mOn $base, but pull --rebase failed (${branch.name} not deleted): '
                 '${_gitErrorLine(pulled.stderr.toString(), 'git pull failed')}\x1b[0m',
                 table: load());
@@ -2909,12 +2589,12 @@ Future<void> _branchesCommand(List<String> args) async {
           // -D: a squash or rebase merge leaves the branch looking unmerged.
           final deleted = Process.runSync('git', ['branch', '-D', branch.name], stderrEncoding: utf8);
           if (deleted.exitCode != 0) {
-            return _PickOutcome.message(
+            return PickOutcome.message(
                 '\x1b[31mOn an up-to-date $base, but unable to delete ${branch.name}: '
                 '${_gitErrorLine(deleted.stderr.toString(), 'git branch -D failed')}\x1b[0m',
                 table: load());
           }
-          return _PickOutcome.message(
+          return PickOutcome.message(
               '\x1b[32mOn an up-to-date $base; deleted ${branch.name}\x1b[0m', table: load());
         });
 
@@ -2925,7 +2605,7 @@ Future<void> _branchesCommand(List<String> args) async {
         if (_worktreeHasChanges()) {
           return warn('The current branch has uncommitted changes; commit or stash them first');
         }
-        return _PickOutcome.finish(() async {
+        return PickOutcome.finish(() async {
           final result = await Process.start('git', ['switch', branch.name], mode: ProcessStartMode.inheritStdio);
           exit(await result.exitCode);
         });
@@ -2933,11 +2613,11 @@ Future<void> _branchesCommand(List<String> args) async {
       case 'open':
         // The PR column's pull request when there is one, else the branch.
         final shown = shownPrFor(branch);
-        if (shown != null) return _PickOutcome.message(_openInBrowser(shown.url));
+        if (shown != null) return PickOutcome.message(_openInBrowser(shown.url));
         if (!branch.onRemote) return warn('${branch.name} is not on a remote');
         final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
         if (remote == null) return warn('Unable to work out the URL of ${branch.remoteName}');
-        return _PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
+        return PickOutcome.message(_openInBrowser(branchWebUrl(remote, branch.remoteBranch)));
 
       case 'tag':
         if (branch.name != _tagBranch) return warn('Only $_tagBranch can be tagged');
@@ -2965,7 +2645,7 @@ Future<void> _branchesCommand(List<String> args) async {
         }
         final remoteTag = tags[tagName];
         final short = commit.substring(0, 7);
-        return _PickOutcome.confirm([
+        return PickOutcome.confirm([
           'Tag ${branch.name} ($short) as \x1b[1m$tagName\x1b[0m and push it to ${branch.remoteName}?',
           if (remoteTag != null)
             '\x1b[33m$tagName is on ${remoteTag.substring(0, 7)} on ${branch.remoteName}; it will be moved\x1b[0m',
@@ -2978,12 +2658,12 @@ Future<void> _branchesCommand(List<String> args) async {
           final pushed = Process.runSync('git', ['push', '-f', branch.remoteName, 'refs/tags/$tagName'],
               stderrEncoding: utf8, environment: {'GIT_TERMINAL_PROMPT': '0'});
           if (pushed.exitCode != 0) {
-            return _PickOutcome.message(
+            return PickOutcome.message(
                 '\x1b[31mTagged $tagName locally, but the push failed: '
                 '${_gitErrorLine(pushed.stderr.toString(), 'git push failed')}\x1b[0m',
                 table: load());
           }
-          return _PickOutcome.message(
+          return PickOutcome.message(
               '\x1b[32mTagged ${branch.name} ($short) $tagName and pushed it to ${branch.remoteName}\x1b[0m',
               table: load());
         });
@@ -2999,7 +2679,7 @@ Future<void> _branchesCommand(List<String> args) async {
         }
         final remote = parseRemoteUrl(_gitOutput(['remote', 'get-url', branch.remoteName]) ?? '');
         if (remote == null) return warn('Unable to work out the URL of ${branch.remoteName}');
-        return _PickOutcome.message(_openInBrowser(pullRequestWebUrl(remote, branch.remoteBranch)));
+        return PickOutcome.message(_openInBrowser(pullRequestWebUrl(remote, branch.remoteBranch)));
 
       case 'push':
         final worktree = _branchWorktrees()[branch.name];
@@ -3026,7 +2706,7 @@ Future<void> _branchesCommand(List<String> args) async {
           return error('Push failed: ${_gitErrorLine(result.stderr.toString(), 'git push failed')}');
         }
         final target = branch.remoteBranch.isEmpty ? branch.name : branch.remoteBranch;
-        return _PickOutcome.message('\x1b[32mPushed ${branch.name} to $remoteName/$target\x1b[0m', table: load());
+        return PickOutcome.message('\x1b[32mPushed ${branch.name} to $remoteName/$target\x1b[0m', table: load());
 
       case 'delete':
         if (branch.name == _tagBranch) return warn("$_tagBranch can't be deleted here");
@@ -3035,7 +2715,7 @@ Future<void> _branchesCommand(List<String> args) async {
         if (worktree != null) {
           return warn("${branch.name} is checked out in ${_displayPath(worktree)}; it can't be deleted");
         }
-        return _PickOutcome.confirm([
+        return PickOutcome.confirm([
           'Delete branch ${branch.name}?',
           if (branch.remoteRef.isEmpty)
             '\x1b[31mWarning: it is not on a remote\x1b[0m'
@@ -3050,7 +2730,7 @@ Future<void> _branchesCommand(List<String> args) async {
           if (!err.contains('not fully merged')) {
             return error(_gitErrorLine(err, 'Unable to delete ${branch.name}'));
           }
-          return _PickOutcome.confirm([
+          return PickOutcome.confirm([
             '${branch.name} is not fully merged.',
             '\x1b[31mIts unmerged commits will be lost. Delete it anyway?\x1b[0m',
           ], () async {
@@ -3320,7 +3000,7 @@ Future<void> _pickBranchesToMerge(String newBranch, List<String> preselected, St
   }
   final selected = [...preselected];
 
-  final keys = _TerminalKeys.open();
+  final keys = TerminalKeys.open();
   if (keys == null) {
     _fail("-i needs a terminal");
   }
@@ -3373,7 +3053,7 @@ Future<void> _pickBranchesToMerge(String newBranch, List<String> preselected, St
     }
 
     final footer = confirming
-        ? _confirmBox([
+        ? confirmBox([
             'Create branch \x1b[1m$newBranch\x1b[0m from ${selected.first}',
             'and merge into it, in this order:',
             for (var i = 1; i < selected.length; i++) '  ${i + 1}. ${selected[i]}',
