@@ -1666,12 +1666,14 @@ List<String> _confirmBox(List<String> lines) {
 /// move; ESC or q exits. Any other recognized key ('enter', 'open',
 /// 'copy-branch', 'delete', ...) goes to [onKey] with the selected row's index,
 /// and returns null to ignore it. [hint] is shown under the table, or when
-/// [hintFor] is given, what it returns for the selected row.
+/// [hintFor] is given, what it returns for the selected row. The row at
+/// [initialIndex] starts out selected.
 Future<void> _pickFromTable(
   String tableText,
   String hint,
   Future<_PickOutcome?> Function(String key, int index) onKey, {
   String Function(int index)? hintFor,
+  int initialIndex = 0,
 }) async {
   final lines = tableText.split('\n').where((l) => l.isNotEmpty).toList();
   final header = lines.take(2).toList();
@@ -1684,7 +1686,7 @@ Future<void> _pickFromTable(
   }
 
   final screenLines = stdout.hasTerminal ? stdout.terminalLines : 24;
-  var selected = 0;
+  var selected = initialIndex.clamp(0, rows.length - 1);
   var top = 0;
   var message = '';
   var drawn = 0;
@@ -2819,6 +2821,7 @@ Future<void> _branchesCommand(List<String> args) async {
       '↑/↓ select, Enter checkout, p push, r open pull request, Ctrl+R review PR with Claude, '
           'm clean up merged, o open on GitHub, Delete delete, F5 refresh, Esc exit',
       hintFor: hintFor,
+      initialIndex: max(0, branches.indexWhere((b) => b.current)),
       (key, index) async {
     final branch = branches[index];
     final unpushed = ahead[index];
