@@ -2643,6 +2643,21 @@ bool _worktreeHasChanges() {
   return changes == null || changes.isNotEmpty;
 }
 
+/// True if the worktree at [path] has any uncommitted changes, staged,
+/// unstaged or untracked, or git cannot tell.
+bool _worktreeHasUncommittedFiles(String path) {
+  final changes = _gitOutput(['-C', path, 'status', '--porcelain']);
+  return changes == null || changes.isNotEmpty;
+}
+
+/// The worktree each checked-out branch is in, by branch name.
+Map<String, String> _branchWorktrees() => {
+      for (final line in (_gitOutput(['for-each-ref', 'refs/heads', '--format=%(refname:lstrip=2)%09%(worktreepath)']) ??
+              '')
+          .split('\n'))
+        if (line.contains('\t') && line.split('\t')[1].isNotEmpty) line.split('\t')[0]: line.split('\t')[1],
+    };
+
 /// The first line of git's error output worth showing.
 String _gitErrorLine(String stderr, String fallback) {
   final lines = stderr.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
@@ -2670,6 +2685,11 @@ Future<void> _branchesCommand(List<String> args) async {
   // Whether the working tree had uncommitted changes at the last load, for
   // the legend; the keys themselves check again.
   var dirty = false;
+  // The branches checked out in a worktree (this one or another) with
+  // uncommitted changes, untracked files included, at the last load.
+  var changedBranches = <String>{};
+  // The worktree each checked-out branch is in, at the last load.
+  var worktrees = <String, String>{};
   // The local tags on each branch's commit, by branch name.
   var branchTags = <String, List<String>>{};
   final upstreams = <String>{};
@@ -2740,6 +2760,11 @@ Future<void> _branchesCommand(List<String> args) async {
     final output = _executeGit(['for-each-ref', 'refs/heads', '--format=$localBranchFormat']);
     branches = parseLocalBranches(output, originRefs);
     dirty = _worktreeHasChanges();
+    worktrees = _branchWorktrees();
+    changedBranches = {
+      for (final e in worktrees.entries)
+        if (_worktreeHasUncommittedFiles(e.value)) e.key,
+    };
     final tagsByCommit = parseTagsByCommit(_gitOutput(['for-each-ref', 'refs/tags', '--format=$tagRefFormat']) ?? '');
     branchTags = {
       for (final line in (_gitOutput(['for-each-ref', 'refs/heads', '--format=%(refname:lstrip=2)%09%(objectname)']) ?? '')
@@ -2798,8 +2823,8 @@ Future<void> _branchesCommand(List<String> args) async {
     final blockedByChanges = b.current && dirty;
     return [
       '↑/↓ select',
-      if (!b.current && !dirty) 'Enter checkout',
-      if (!blockedByChanges && (!b.onRemote || unpushed > 0)) 'p push',
+      if (!b.current && !dirty && !worktrees.containsKey(b.name)) 'Enter checkout',
+      if (!changedBranches.contains(b.name) && (!b.onRemote || unpushed > 0)) 'p push',
       if (b.name != _tagBranch && b.onRemote && unpushed == 0 && !blockedByChanges && prFor(b) == null)
         'r open pull request',
       if (b.name == _tagBranch && b.onRemote && unpushed == 0 && !(branchTags[b.name] ?? []).any(isVersionTag))
@@ -2810,7 +2835,7 @@ Future<void> _branchesCommand(List<String> args) async {
         'o open PR #${shownPrFor(b)!.number}'
       else if (b.onRemote)
         'o open on GitHub',
-      if (!b.current && b.name != _tagBranch) 'Delete delete',
+      if (!b.current && b.name != _tagBranch && !worktrees.containsKey(b.name)) 'Delete delete',
       'F5 refresh',
       'Esc exit',
     ].join(', ');
@@ -2895,6 +2920,8 @@ Future<void> _branchesCommand(List<String> args) async {
 
       case 'enter':
         if (branch.current) return warn('Already on ${branch.name}');
+        final worktree = _branchWorktrees()[branch.name];
+        if (worktree != null) return warn('${branch.name} is checked out in ${_displayPath(worktree)}');
         if (_worktreeHasChanges()) {
           return warn('The current branch has uncommitted changes; commit or stash them first');
         }
@@ -2975,8 +3002,10 @@ Future<void> _branchesCommand(List<String> args) async {
         return _PickOutcome.message(_openInBrowser(pullRequestWebUrl(remote, branch.remoteBranch)));
 
       case 'push':
-        if (branch.current && _worktreeHasChanges()) {
-          return warn('${branch.name} has uncommitted changes; commit or stash them first');
+        final worktree = _branchWorktrees()[branch.name];
+        if (worktree != null && _worktreeHasUncommittedFiles(worktree)) {
+          return warn('${branch.name} has uncommitted changes'
+              '${branch.current ? '' : ' in ${_displayPath(worktree)}'}; commit or stash them first');
         }
         if (branch.onRemote && (unpushed ?? 0) == 0) {
           return warn('${branch.name} has nothing to push to ${branch.remote}');
@@ -3002,6 +3031,10 @@ Future<void> _branchesCommand(List<String> args) async {
       case 'delete':
         if (branch.name == _tagBranch) return warn("$_tagBranch can't be deleted here");
         if (branch.current) return warn("${branch.name} is the current branch; it can't be deleted");
+        final worktree = _branchWorktrees()[branch.name];
+        if (worktree != null) {
+          return warn("${branch.name} is checked out in ${_displayPath(worktree)}; it can't be deleted");
+        }
         return _PickOutcome.confirm([
           'Delete branch ${branch.name}?',
           if (branch.remoteRef.isEmpty)
@@ -3041,10 +3074,12 @@ void _printBranchesUsage() {
   print("and its status: its open one, or else its newest merged or closed one (looked");
   print("up with gh). Pick one with the arrow keys (or j/k):");
   print("");
-  print("  Enter   Check it out; refused while the current branch has uncommitted changes");
+  print("  Enter   Check it out; refused while the current branch has uncommitted changes,");
+  print("          and for a branch checked out in another worktree");
   print("  p       Push it, when it has commits its remote branch doesn't or no remote");
   print("          branch at all (then it is pushed to origin and tracks it there);");
-  print("          refused for the current branch while it has uncommitted changes");
+  print("          refused while the worktree it is checked out in (this one or another)");
+  print("          has uncommitted changes, untracked files included");
   print("  t       On main: tag it with today's date (vYYYY-MM-DD, as tag-today does)");
   print("          and push the tag, after confirming; refused while main has unpushed");
   print("          commits or its commit already has a version tag (v followed by a");
@@ -3063,7 +3098,8 @@ void _printBranchesUsage() {
   print("  o       Open its pull request (the one in the PR column, which is also a");
   print("          link in terminals that support them) in the browser,");
   print("          or when it has none, the branch on GitHub, when it is on a remote");
-  print("  Delete  Delete it (not main) after confirming (warns about unpushed commits); a branch that");
+  print("  Delete  Delete it (not main, nor a branch checked out in another worktree) after");
+  print("          confirming (warns about unpushed commits); a branch that");
   print("          is not fully merged needs a second confirmation");
   print("  F5      Refresh: look up the pull requests and read the branches again");
   print("  Esc, q  Exit");
